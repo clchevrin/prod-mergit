@@ -1,2 +1,42 @@
-vendor/
-.idea/
+# --- Dépendances ---------------------------------------------------------
+# Le slash initial ancre la règle à la racine du dépôt : un éventuel dossier
+# src/.../vendor/ légitime ne serait pas ignoré par erreur.
+/vendor/
+
+# prod-mergit est distribué comme bibliothèque (type: library) : c'est
+# l'application qui l'installe qui fige les versions dans SON composer.lock.
+# Committer le nôtre n'apporterait rien et créerait du bruit de merge.
+# À supprimer de cette liste si le paquet devient une application autonome.
+/composer.lock
+
+# --- Environnement -------------------------------------------------------
+# Les commandes lisent HOST_REMOTE_DIR depuis l'environnement. Les fichiers
+# .env.local contiennent des chemins serveur propres à chaque machine et ne
+# doivent jamais partir dans le dépôt. Le .env de référence, lui, se committe.
+/.env.local
+/.env.*.local
+/.env.local.php
+
+# --- Outils de qualité ---------------------------------------------------
+/.php-cs-fixer.cache
+/.phpunit.result.cache
+/.phpunit.cache/
+/phpstan.neon
+/.phpstan.cache/
+/var/
+/build/
+/coverage/
+
+# --- IDE et éditeurs -----------------------------------------------------
+/.idea/
+/.vscode/
+/.fleet/
+*.swp
+*~
+
+# --- Systèmes de fichiers ------------------------------------------------
+# Windows
+Thumbs.db
+Desktop.ini
+# macOS (utile si le dépôt est cloné ailleurs)
+.DS_Store

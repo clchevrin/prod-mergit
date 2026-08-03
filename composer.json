@@ -1,17 +1,30 @@
 {
     "name": "clchevrin/prod-mergit",
     "description": "Permet de créer un dépôt Git relais sur un serveur après le transfert complet du dossier du projet. Le paquet permet ensuite de fusionner proprement les modifications avec le dépôt de production, tout en visualisant les changements avant leur intégration, sans impacter la version en production.",
-    "type": "symfony-bundle",
-    "autoload": {
-        "psr-4": {
-            "Clchevrin\\ProdMergit\\": "src/"
-        }
-    },
+    "type": "library",
+    "license": "EUPL-1.2",
+    "keywords": ["git", "deploiement", "symfony", "console", "air-gapped"],
     "authors": [
         {
             "name": "Clément Chevrin",
             "email": "95890679+ClementChevrin@users.noreply.github.com"
         }
     ],
-    "require": {}
+    "require": {
+        "php": ">=8.1",
+        "symfony/console": "^6.4 || ^7.0",
+        "symfony/dependency-injection": "^6.4 || ^7.0",
+        "symfony/filesystem": "^6.4 || ^7.0",
+        "symfony/process": "^6.4 || ^7.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "Clchevrin\\ProdMergit\\": "src/"
+        }
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
 }
