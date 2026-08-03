@@ -1,0 +1,16 @@
+{
+    "name": "clchevrin/prod-mergit",
+    "type": "symfony-bundle",
+    "autoload": {
+        "psr-4": {
+            "Clchevrin\\ProdMergit\\": "src/"
+        }
+    },
+    "authors": [
+        {
+            "name": "Clément Chevrin",
+            "email": "95890679+ClementChevrin@users.noreply.github.com"
+        }
+    ],
+    "require": {}
+}
