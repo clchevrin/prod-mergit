@@ -26,9 +26,9 @@ use Symfony\Component\Filesystem\Exception\IOExceptionInterface;
 use Symfony\Component\Filesystem\Filesystem;
 
 /**
- * Déploiement « air-gapped » — copie des DÉPENDANCES (complément de app:git:push).
+ * Déploiement « air-gapped » — copie des DÉPENDANCES (complément de git:push).
  *
- * Le code part par git (app:git:push, qui respecte le .gitignore). Les gros dossiers
+ * Le code part par git (git:push, qui respecte le .gitignore). Les gros dossiers
  * de dépendances, eux, ne sont PAS versionnés : ils gonfleraient l'historique et n'ont
  * pas vocation à être fusionnés fichier par fichier. Cette commande les copie tels
  * quels depuis le projet vers la prod.

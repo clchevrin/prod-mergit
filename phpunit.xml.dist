@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd"
+         bootstrap="vendor/autoload.php"
+         colors="true"
+         failOnWarning="true"
+         failOnRisky="true"
+         cacheDirectory=".phpunit.cache">
+
+    <testsuites>
+        <!-- Helpers purs : rapides, sans accès disque ni git. -->
+        <testsuite name="unit">
+            <directory>tests/Unit</directory>
+        </testsuite>
+        <!-- Dépôts git réels créés dans un dossier temporaire. -->
+        <testsuite name="integration">
+            <directory>tests/Integration</directory>
+        </testsuite>
+    </testsuites>
+
+    <source>
+        <include>
+            <directory>src</directory>
+        </include>
+    </source>
+
+    <php>
+        <!-- Les commandes lisent l'environnement via $_ENV / $_SERVER / getenv().
+             On neutralise toute valeur héritée du poste pour que la suite soit
+             reproductible : chaque test pose explicitement ce dont il a besoin. -->
+        <env name="HOST_REMOTE_DIR" value="" force="true"/>
+        <env name="HOST_TARGET_DIR" value="" force="true"/>
+        <!-- Git refuse de committer sans identité. On en fournit une neutre,
+             indépendante de la configuration globale de la machine. -->
+        <env name="GIT_AUTHOR_NAME" value="prod-mergit tests" force="true"/>
+        <env name="GIT_AUTHOR_EMAIL" value="tests@example.invalid" force="true"/>
+        <env name="GIT_COMMITTER_NAME" value="prod-mergit tests" force="true"/>
+        <env name="GIT_COMMITTER_EMAIL" value="tests@example.invalid" force="true"/>
+    </php>
+</phpunit>

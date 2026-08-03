@@ -41,12 +41,12 @@ use Symfony\Component\Console\Output\OutputInterface;
  * Elle ne gère que le côté SOURCE :
  *   1. elle commit l'état courant du projet en respectant le `.gitignore` : seul le
  *      CODE part par git. Les grosses dépendances (vendor/, node_modules/) en sont
- *      exclues et transférées à part par la commande « app:git:deps » ;
- *   2. elle pousse ce commit vers un dépôt relais local de type « bare », nommé
- *      d'après le projet, situé sous HOST_REMOTE_DIR.
+ *      exclues et transférées à part par la commande « git:deps » ;
+ *   2. elle pousse ce commit vers un dépôt relais local de type « bare », situé
+ *      exactement à HOST_REMOTE_DIR (un relais par projet).
  *
- * Le côté CIBLE (fetch + merge dans la prod) est pris en charge par « app:git:merge »
- * et « app:git:audit ». Les commandes du premier déploiement (à faire à la main) sont
+ * Le côté CIBLE (fetch + merge dans la prod) est pris en charge par « git:merge »
+ * et « git:audit ». Les commandes du premier déploiement (à faire à la main) sont
  * rappelées en fin d'exécution.
  *
  * Verbosité
@@ -57,7 +57,7 @@ use Symfony\Component\Console\Output\OutputInterface;
  *
  * Variables d'environnement (.env / .env.local)
  * ---------------------------------------------
- *   HOST_REMOTE_DIR : dossier racine des dépôts relais (ex. "C:/git/remote").
+ *   HOST_REMOTE_DIR : chemin du dépôt relais bare de CE projet (ex. "C:/git/relais-monprojet").
  *   HOST_TARGET_DIR : emplacement de la prod, repris dans les instructions finales.
  */
 #[AsCommand(
@@ -75,7 +75,7 @@ final class GitPushCommand extends AbstractGitCommand
             ->addArgument(
                 'name',
                 InputArgument::OPTIONAL,
-                "Nom du dépôt relais (par défaut : déduit de composer.json, puis du dossier).",
+                "Nom du dépôt relais (par défaut : déduit de HOST_REMOTE_DIR, puis de composer.json, puis du dossier).",
             )
             ->addOption(
                 'message',
@@ -121,7 +121,7 @@ final class GitPushCommand extends AbstractGitCommand
         $targetDir  = $this->env('HOST_TARGET_DIR');
         if (null === $remoteBase) {
             $this->finishProcess("");
-            $io->error("HOST_REMOTE_DIR est absente ou vide. Définissez-la dans .env (ex. : HOST_REMOTE_DIR=\"C:/git/remote\").");
+            $io->error("HOST_REMOTE_DIR est absente ou vide. Définissez-la dans .env (ex. : HOST_REMOTE_DIR=\"C:/git/relais-monprojet\").");
             return Command::FAILURE;
         }
         if (null === $targetDir) {
@@ -236,8 +236,8 @@ final class GitPushCommand extends AbstractGitCommand
     /**
      * Affiche les commandes du PREMIER déploiement, à exécuter à la main côté prod.
      *
-     * Une fois ce socle posé, les déploiements suivants se font avec « app:git:merge »
-     * puis « app:git:audit ».
+     * Une fois ce socle posé, les déploiements suivants se font avec « git:merge »
+     * puis « git:audit ».
      *
      * @param string $projectName Nom du remote/relais.
      * @param string $remoteDir   Chemin du dépôt relais (bare).

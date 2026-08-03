@@ -1,0 +1,58 @@
+# =========================================================================
+#  Normalisation des fins de ligne
+# =========================================================================
+# Windows termine ses lignes par CRLF, Linux par LF. Git compare octet par
+# octet : sans règle commune, un fichier écrit sous Windows et le même fichier
+# lu sous Linux apparaissent intégralement modifiés, ligne par ligne.
+#
+# C'est un enjeu direct pour ce paquet, dont le métier est justement de faire
+# des diff et des merge entre un poste de développement Windows et une
+# production Linux. Sans cette règle, git:merge remonterait des conflits sur
+# du code que personne n'a touché.
+#
+# text=auto : Git détecte les fichiers texte et les stocke en LF dans le dépôt.
+# eol=lf    : ils sont aussi restitués en LF sur le disque, y compris sous
+#             Windows. La règle vit dans le dépôt, donc elle s'applique à tous
+#             sans configuration locale.
+* text=auto eol=lf
+
+# Exceptions : ces formats exigent CRLF pour être exécutables sous Windows.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Fichiers binaires : Git ne doit y toucher sous aucun prétexte.
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.ico  binary
+*.pdf  binary
+*.zip  binary
+*.gz   binary
+*.phar binary
+
+# =========================================================================
+#  Contenu exclu de l'archive de distribution
+# =========================================================================
+# Lors d'un « composer require », Composer télécharge une archive du dépôt.
+# Les fichiers marqués export-ignore n'y figurent pas : inutile d'installer
+# l'outillage de développement chez ceux qui consomment le bundle.
+#
+# Ne jamais marquer LICENSE en export-ignore : l'EUPL impose que la licence
+# accompagne chaque copie distribuée du logiciel.
+/.gitattributes  export-ignore
+/.gitignore      export-ignore
+/.editorconfig   export-ignore
+/.github         export-ignore
+/tests           export-ignore
+/phpunit.xml.dist export-ignore
+/phpstan.neon    export-ignore
+/.php-cs-fixer.dist.php export-ignore
+
+# =========================================================================
+#  Confort de relecture
+# =========================================================================
+# Indique à Git que ces fichiers sont générés : ils sont repliés par défaut
+# dans les diff des plateformes de revue.
+/composer.lock  linguist-generated=true

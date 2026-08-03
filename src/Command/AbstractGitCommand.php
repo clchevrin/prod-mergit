@@ -144,8 +144,9 @@ abstract class AbstractGitCommand extends Command
     /**
      * Déduit le nom du dépôt relais, en snake_case.
      *
-     * Priorité : argument explicite, sinon champ « name » de composer.json, sinon nom
-     * du dossier du projet. On ne conserve que la partie après un éventuel « / ».
+     * Priorité : argument explicite, sinon dernier segment de HOST_REMOTE_DIR,
+     * sinon champ « name » de composer.json, sinon nom du dossier du projet.
+     * On ne conserve que la partie après un éventuel « / ».
      *
      * @param string|null $argument Valeur de l'argument « name » (null si absent).
      *
@@ -197,7 +198,12 @@ abstract class AbstractGitCommand extends Command
     }
 
     /**
-     * Construit le chemin du dépôt relais à partir de HOST_REMOTE_DIR et du nom de remote.
+     * Renvoie le chemin du dépôt relais : HOST_REMOTE_DIR, séparateurs de fin retirés.
+     *
+     * Le nom du remote n'entre PAS dans ce chemin : HOST_REMOTE_DIR désigne
+     * directement le dépôt bare, et non un dossier qui en contiendrait plusieurs.
+     * Un relais correspond donc à un projet ; déployer deux projets suppose deux
+     * valeurs distinctes de HOST_REMOTE_DIR.
      *
      * @return string|null Chemin du dépôt relais (bare), ou null si HOST_REMOTE_DIR est absente.
      */

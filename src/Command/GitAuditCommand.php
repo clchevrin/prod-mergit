@@ -25,7 +25,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 /**
  * Déploiement « air-gapped » — audit et finalisation du merge côté PROD.
  *
- * À lancer après « app:git:merge » lorsqu'il y avait des conflits. Elle :
+ * À lancer après « git:merge » lorsqu'il y avait des conflits. Elle :
  *   1. liste les fichiers encore en conflit, chacun sous la forme
  *      « chemin/relatif/au/projet : N conflits » (N = nombre de marqueurs « <<<<<<< »
  *      restants dans le fichier) ;
@@ -86,7 +86,7 @@ final class GitAuditCommand extends AbstractGitCommand
         // Il reste des marqueurs → on affiche la liste et on s'arrête.
         if ($totalMarkers > 0) {
             $this->ioMap($map);
-            $io->warning("Il reste {$totalMarkers} marqueur(s) de conflit. Édite les fichiers ci-dessus, puis relance « app:git:audit ».");
+            $io->warning("Il reste {$totalMarkers} marqueur(s) de conflit. Édite les fichiers ci-dessus, puis relance « git:audit ».");
 
             return Command::SUCCESS;
         }
