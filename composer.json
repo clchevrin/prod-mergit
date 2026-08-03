@@ -1,5 +1,6 @@
 {
     "name": "clchevrin/prod-mergit",
+    "description": "Permet de créer un dépôt Git relais sur un serveur après le transfert complet du dossier du projet. Le paquet permet ensuite de fusionner proprement les modifications avec le dépôt de production, tout en visualisant les changements avant leur intégration, sans impacter la version en production.",
     "type": "symfony-bundle",
     "autoload": {
         "psr-4": {
