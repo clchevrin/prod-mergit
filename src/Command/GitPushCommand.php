@@ -46,8 +46,8 @@ use Symfony\Component\Console\Output\OutputInterface;
  *      exactement à HOST_REMOTE_DIR (un relais par projet).
  *
  * Le côté CIBLE (fetch + merge dans la prod) est pris en charge par « git:merge »
- * et « git:audit ». Les commandes du premier déploiement (à faire à la main) sont
- * rappelées en fin d'exécution.
+ * et « git:audit », la mise en place initiale par « git:baseline ». La marche à
+ * suivre côté prod est rappelée en fin d'exécution, chemins déjà substitués.
  *
  * Verbosité
  * ---------
@@ -103,15 +103,9 @@ final class GitPushCommand extends AbstractGitCommand
         $io->title('Déploiement git vers le relais local');
 
         // --- Étape 1 : git est-il présent sur le système ? -----------------------
-        $this->doSomethingTitle('Vérification de la présence de git:');
-        $this->startProcess();
-        $version = $this->git(['--version']);
-        if (!$version->isSuccessful()) {
-            $this->finishProcess("");
-            $io->error("Git est introuvable dans le PATH. Installez-le (ou ajoutez-le au PATH) puis relancez.");
+        if (!$this->ensureGitIsAvailable()) {
             return Command::FAILURE;
         }
-        $this->finishProcess(trim($version->getOutput()) . ' détecté');
 
         // --- Étape 2 : les variables d'environnement sont-elles présentes ? ------
         $this->doSomethingTitle('Vérification des variables d’environnement:');
@@ -234,10 +228,11 @@ final class GitPushCommand extends AbstractGitCommand
     }
 
     /**
-     * Affiche les commandes du PREMIER déploiement, à exécuter à la main côté prod.
+     * Rappelle la marche à suivre côté prod, avec les chemins déjà substitués.
      *
-     * Une fois ce socle posé, les déploiements suivants se font avec « git:merge »
-     * puis « git:audit ».
+     * Une prod encore vierge passe d'abord par « git:baseline » ; ensuite, chaque
+     * déploiement enchaîne « git:check », « git:deps », « git:diff », « git:merge »
+     * et, en cas de conflit, « git:audit ».
      *
      * @param string $projectName Nom du remote/relais.
      * @param string $remoteDir   Chemin du dépôt relais (bare).
@@ -250,25 +245,23 @@ final class GitPushCommand extends AbstractGitCommand
             return;
         }
 
-        $io->section('Premier déploiement — à faire une fois, à la main, dans la prod');
+        $io->section('La suite');
 
-        $this->doSomethingTitle('La prod n’a pas encore de .git :');
+        $this->doSomethingTitle('Depuis ce dossier-ci :');
         $io->writeln([
-            "  cd \"{$targetDir}\"",
-            '  git init',
-            '  git add -A',
-            '  git commit -m "Baseline prod"',
-            "  git remote add {$projectName} \"{$remoteDir}\"",
-            "  git fetch {$projectName}",
-            "  git merge {$projectName}/main --allow-unrelated-histories",
+            '  php bin/console git:baseline   # seulement si la prod n’a pas encore de .git',
+            '  php bin/console git:deps       # copie de vendor/ et node_modules/ vers la prod',
         ]);
+        $io->writeln("  <comment>(baseline prépare {$targetDir} : dépôt, commit de référence et remote « {$projectName} » vers {$remoteDir})</comment>");
 
         $io->newLine();
-        $this->doSomethingTitle('Ensuite, les déploiements suivants se font avec :');
+        $this->doSomethingTitle('Puis, depuis la prod :');
         $io->writeln([
-            '  php bin/console git:deps',
-            '  php bin/console git:merge',
-            '  php bin/console git:audit',
+            "  cd \"{$targetDir}\"",
+            '  php bin/console git:check   # contrôle de l’environnement',
+            '  php bin/console git:diff    # relecture de ce qui va changer',
+            '  php bin/console git:merge   # application',
+            '  php bin/console git:audit   # seulement en cas de conflit',
         ]);
         $io->newLine();
     }

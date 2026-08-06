@@ -77,14 +77,16 @@ abstract class AbstractGitCommand extends Command
      * Respecte la verbosité : en -v la commande lancée est affichée, en -vv sa sortie
      * également. Pas de timeout (un add/commit/push sur un gros projet peut être long).
      *
-     * @param list<string> $args Arguments transmis à git (sans le mot « git »).
-     * @param string|null  $cwd  Répertoire de travail ; null = racine du projet.
+     * @param list<string>             $args Arguments transmis à git (sans le mot « git »).
+     * @param string|null              $cwd  Répertoire de travail ; null = racine du projet.
+     * @param array<string,string>|null $env  Variables d'environnement ajoutées à celles héritées
+     *                                       (ex. GIT_INDEX_FILE pour travailler sur un index jetable).
      *
      * @return Process Le processus déjà exécuté (interroger isSuccessful(), getOutput()…).
      */
-    protected function git(array $args, ?string $cwd = null): Process
+    protected function git(array $args, ?string $cwd = null, ?array $env = null): Process
     {
-        $process = new Process(['git', ...$args], $cwd ?? $this->projectDir);
+        $process = new Process(['git', ...$args], $cwd ?? $this->projectDir, $env);
         $process->setTimeout(null);
 
         if ($this->io?->isVerbose()) {
@@ -101,6 +103,34 @@ abstract class AbstractGitCommand extends Command
         }
 
         return $process;
+    }
+
+    /**
+     * Vérifie que git est utilisable, en annonçant l'étape comme les autres.
+     *
+     * C'est le tout premier contrôle de chaque commande : sans binaire git, aucune
+     * des étapes suivantes n'a de sens, et le message d'erreur doit être le même
+     * partout. L'appelant se contente de traduire un « false » en
+     * {@see \Symfony\Component\Console\Command\Command::FAILURE}.
+     *
+     * @return bool True si git répond, false après affichage de l'erreur.
+     */
+    protected function ensureGitIsAvailable(): bool
+    {
+        $this->doSomethingTitle('Vérification de la présence de git:');
+        $this->startProcess();
+        $version = $this->git(['--version']);
+
+        if (!$version->isSuccessful()) {
+            $this->finishProcess('');
+            $this->io?->error("Git est introuvable dans le PATH. Installez-le (ou ajoutez-le au PATH) puis relancez.");
+
+            return false;
+        }
+
+        $this->finishProcess(trim($version->getOutput()) . ' détecté');
+
+        return true;
     }
 
     /**

@@ -8,31 +8,75 @@ Git comme moteur de mise à jour dans ce contexte. Le code transite par un **dé
 relais local** posé sur le serveur, et la fusion dans la production reste relisible
 fichier par fichier, avec une protection par défaut contre les suppressions.
 
-Le paquet fournit quatre commandes console pour Symfony.
+Le paquet fournit treize commandes console pour Symfony : huit pour le flux de
+déploiement lui-même, cinq pour le contrôler, le relire et revenir en arrière.
 
 ## Comment ça marche
 
-```
-   POSTE DE DÉV                    SERVEUR (hors réseau)
-   ────────────                    ─────────────────────
+Quatre emplacements interviennent. Chaque commande se lance depuis l'un d'eux, et la
+plupart travaillent sur ce même dossier — les deux exceptions sont signalées.
 
-   projet                          relais (bare)          production
-     │                                  │                      │
-     │  git:push ────────────────────▶  │                      │
-     │  (le code, .gitignore respecté)  │                      │
-     │                                  │  ◀──── git:merge ────│
-     │                                  │   (fetch + fusion)   │
-     │  git:deps ──────────────────────────────────────────▶   │
-     │  (vendor/, node_modules/ : copie directe)               │
-                                                               │
-                                        git:audit ────────────▶│
-                                        (reprise après conflit)
+```
+      A                    B                          C               D
+ POSTE DE DÉV      DOSSIER DÉCOMPRESSÉ           RELAIS (bare)    PRODUCTION
+ ────────────      ───────────────────           ─────────────    ──────────
+ votre projet      copie posée à la main         HOST_REMOTE_DIR  HOST_TARGET_DIR
+      │                    │                          │               │
+      ╞═══ git:pack ══════▶│                          │               │
+      │    tout le dossier, .git compris              │               │
+      │                    │                          │               │
+      │                    ├─── git:remote ──────────▶│               │
+      │                    │    branche le remote sur C ; réinit du .git
+      │                    │                          │               │
+      │                    ├─── git:preview ─────────▶│               │
+      │                    │    ce que le push déposerait             │
+      │                    │                          │               │
+      │                    ├─── git:push ────────────▶│               │
+      │                    │    .gitignore respecté ; crée C au besoin
+      │                    │                          │               │
+      │                    ├─── git:baseline ─────────┼──────────────▶│
+      │                    │    une seule fois : D vide → clone de C ;
+      │                    │    D en service → photographie de l'existant
+      │                    │                          │               │
+      │                    ├─── git:deps ─────────────┼──────────────▶│
+      │                    │    vendor/, node_modules/ — hors git
+      │                    │                          │               │
+      │                    │                          │◀── git:diff ──┤
+      │                    │                          │   ce que la fusion
+      │                    │                          │   apporterait │
+      │                    │                          │               │
+      │                    │                          │◀── git:merge ─┤
+      │                    │                          │   fetch + fusion,
+      │                    │                          │   sans suppression
 ```
 
-Le **code** passe par Git, ce qui donne un différentiel lisible et un historique.
-Les **dépendances** (`vendor/`, `node_modules/`) sont copiées telles quelles : elles
-n'ont pas vocation à être fusionnées fichier par fichier, et une prod sans Internet
-ne peut de toute façon lancer ni `composer install` ni `npm install`.
+Une fois la production dotée de son dépôt, les commandes de contrôle et de reprise se
+lancent depuis **D**, et n'y touchent qu'à elle :
+
+```
+   git:check ─── état de l'environnement, n'applique rien
+
+   git:diff ──── ce que la fusion apporterait
+
+   git:merge ─┬─ aucun conflit ──▶ fusion finalisée
+              │
+              └─ conflit ────────▶ édition des fichiers, puis :
+                                     git:audit  compte les marqueurs et commite
+                                     git:abort  abandonne la fusion en cours
+
+   git:rollback ─ défait une fusion déjà commitée (tag de sauvegarde posé avant)
+
+   git:log ────── quels déploiements sont passés, du plus récent au plus ancien
+```
+
+Le transport se fait par une archive (`git:pack`), seul canal disponible quand le
+serveur n'a ni SSH ni Internet. Une fois décompressée, cette copie du projet sert de
+source au dépôt relais.
+
+Le **code** passe ensuite par Git, ce qui donne un différentiel lisible et un
+historique. Les **dépendances** (`vendor/`, `node_modules/`) sont copiées telles
+quelles : elles n'ont pas vocation à être fusionnées fichier par fichier, et une prod
+sans Internet ne peut de toute façon lancer ni `composer install` ni `npm install`.
 
 ## Installation
 
@@ -111,6 +155,102 @@ projets, prévoyez deux chemins distincts.
 
 ## Les commandes
 
+### `git:pack` — poste de dév
+
+Archive l'intégralité du projet dans un zip prêt à être transporté sur le serveur.
+
+```bash
+php bin/console git:pack
+php bin/console git:pack D:/transferts
+php bin/console git:pack D:/transferts/livraison-du-jour.zip
+```
+
+| Paramètre | Effet |
+|---|---|
+| `destination` (optionnel) | Dossier de sortie, ou chemin complet du `.zip`. Par défaut : la racine du projet. Un chemin relatif est résolu depuis le projet. |
+
+L'archive contient le **dossier du projet lui-même**, et non son contenu en vrac :
+
+```
+monprojet-20260804-153012.zip
+  └── monprojet/
+        ├── src/
+        ├── vendor/
+        └── ...
+```
+
+Tout est embarqué, sans exception : le code, `vendor/`, `node_modules/` et `.git`.
+Le `.git` compte : c'est lui qui permet au `git:push` lancé depuis le dossier
+décompressé de repartir de l'historique existant, au lieu d'en recréer un neuf à
+chaque transfert — ce qui obligerait ensuite chaque fusion à accepter des histoires
+non liées.
+
+Deux exceptions, volontaires et annoncées en fin d'exécution : les liens symboliques
+(leur cible n'a pas de sens sur une autre machine, et ils feraient boucler le
+parcours) et les archives déjà produites par la commande, qui grossiraient sinon à
+chaque passage. `-v` en donne le détail.
+
+### `git:remote` — dans le dossier décompressé
+
+Branche la copie décompressée sur le relais.
+
+```bash
+php bin/console git:remote
+php bin/console git:remote mon-relais
+```
+
+| Paramètre | Effet |
+|---|---|
+| `name` (optionnel) | Nom du remote, même résolution que pour `git:push`. |
+
+Le `.git` trouvé dans le dossier décompressé vient du poste de dév : son remote pointe
+sur GitHub, ou sur un chemin du poste de dév — jamais sur le relais du serveur. Il
+arrive aussi qu'il n'y ait pas de `.git` du tout, supprimé avant la mise en archive ou
+après la décompression. La commande traite ces deux cas :
+
+- dépôt présent → l'URL du remote est posée sur `HOST_REMOTE_DIR` ;
+- dépôt absent → le dépôt est réinitialisé sur `main`, puis le remote ajouté.
+
+Elle ne commite pas, ne pousse pas, et ne crée pas le relais. Elle dit au passage ce
+qu'elle trouve au bout de `HOST_REMOTE_DIR`, ce qui oriente la suite : un relais déjà
+peuplé se relit avec `git:preview`, un relais absent sera créé par `git:push`.
+
+> Un dépôt réinitialisé repart d'une **histoire neuve**. Si le relais a déjà reçu des
+> commits, `git:push` sera refusé — les deux historiques n'ont aucun ancêtre commun.
+> La commande le signale immédiatement plutôt que de laisser le push échouer. Dans ce
+> cas, repartez d'une archive `git:pack` contenant le `.git` du poste de dév.
+
+### `git:preview` — dans le dossier décompressé, avant de pousser
+
+Compare le dossier décompressé au relais et détaille ce que `git:push` enverrait.
+
+```bash
+php bin/console git:preview
+```
+
+| Paramètre | Effet |
+|---|---|
+| `name` (optionnel) | Nom du remote, même résolution que pour `git:push`. |
+
+C'est le pendant de `git:diff`, un cran plus tôt dans la chaîne : `git:diff` se lance
+en prod et montre ce que la fusion apporterait, `git:preview` se lance sur le serveur
+et montre ce que l'envoi déposerait sur le relais — nouveaux fichiers, modifications,
+renommages, suppressions.
+
+La comparaison porte sur le **contenu réel du dossier**, et pas seulement sur ce qui y
+est commité : c'est bien ce que `git:push` enverrait, puisqu'il commence par un
+`git add -A`. Le `.gitignore` est respecté, `vendor/` et `node_modules/` restent donc
+en dehors. L'inventaire est construit dans un index git jetable : l'index du dépôt
+n'est pas modifié, aucun fichier n'est touché.
+
+Deux avertissements valent le détour :
+
+- les fichiers présents sur le relais et absents du dossier partiraient comme des
+  **suppressions** — le signe habituel d'une archive incomplète ;
+- si le relais a des commits absents du dossier, l'archive décompressée est
+  **périmée** et `git:push` sera refusé (non fast-forward). Mieux vaut repartir d'un
+  `git:pack` à jour que de forcer l'envoi.
+
 ### `git:push` — poste de dév
 
 Commite l'état courant du projet et le pousse vers le relais. Crée le dépôt du
@@ -179,34 +319,213 @@ php bin/console git:deps assets-compiles
 |---|---|
 | `dirs` (optionnel, multiple) | Dossiers à copier. Par défaut : `vendor` et `node_modules`. |
 
+### `git:baseline` — une seule fois, depuis le dossier décompressé
+
+Prépare une production qui n'a pas encore de dépôt Git : initialisation, remote vers
+le relais, première récupération.
+
+```bash
+php bin/console git:baseline
+```
+
+| Paramètre | Effet |
+|---|---|
+| `name` (optionnel) | Nom du remote, même résolution que pour `git:push`. |
+
+C'est la **seule commande du flux prod à ne pas travailler dans le dossier d'où on la
+lance** : elle agit sur `HOST_TARGET_DIR`. La raison est mécanique — si la production
+a besoin d'une baseline, c'est qu'elle n'a pas encore de dépôt, donc peut-être pas non
+plus de `bin/console` ni de `vendor/`. On ne peut pas ouvrir un terminal utile dans un
+dossier qui ne contient pas encore l'application. Elle se lance donc depuis la copie
+décompressée, et vise la prod.
+
+La suite dépend de ce qu'elle trouve :
+
+- **production vierge** (aucun fichier) — elle reçoit directement le contenu du
+  relais et devient un clone à part entière. Rien ne peut être écrasé, puisqu'il n'y
+  a rien. Bénéfice durable : les déploiements suivants seront de simples avances
+  rapides, sans histoires non liées ni conflit artificiel ;
+- **production déjà en service** (des fichiers, mais pas de dépôt) — son état actuel
+  est photographié dans un commit `Baseline prod` et devient le point de départ. Rien
+  n'est écrasé, et la commande s'arrête là : confronter cet état au relais est le
+  travail de `git:merge`.
+
+Si la production possède déjà un `.git`, la commande refuse de s'exécuter — la
+baseline a déjà été posée, c'est `git:merge` qu'il faut lancer, depuis la production.
+
+## Contrôler, relire, revenir en arrière
+
+### `git:check` — avant toute opération
+
+Passe l'environnement en revue sans rien appliquer : `git` dans le `PATH`, variables
+définies, relais valide, remote aligné sur `HOST_REMOTE_DIR`, fusion restée en
+suspens, écart de commits avec le relais.
+
+```bash
+php bin/console git:check
+```
+
+C'est la commande qui attrape la panne la plus fréquente — un `HOST_REMOTE_DIR` qui
+diverge entre les deux `.env.local` — avant qu'on ne touche à la production. Elle
+sort en échec s'il reste un point bloquant, donc elle s'utilise aussi dans un script.
+
+### `git:diff` — relire avant de fusionner
+
+Affiche les commits en attente sur le relais et les fichiers qui seraient ajoutés,
+modifiés, renommés ou supprimés. Rien n'est appliqué : la récupération se fait vers
+`FETCH_HEAD`, sans toucher à la configuration du dépôt.
+
+```bash
+php bin/console git:diff
+```
+
+| Paramètre | Effet |
+|---|---|
+| `name` (optionnel) | Nom du remote, même résolution que pour `git:push`. |
+
+Les suppressions sont listées à part, avec le rappel que `git:merge` les bloque par
+défaut.
+
+### `git:abort` — sortir d'une fusion en conflit
+
+Abandonne la fusion en cours et remet les fichiers dans l'état qu'ils avaient juste
+avant, marqueurs de conflit compris.
+
+```bash
+php bin/console git:abort
+```
+
+Le commit `Delta prod` créé par `git:merge` est conservé : il protège les
+modifications faites directement sur le serveur.
+
+### `git:rollback` — défaire une fusion terminée
+
+Repère le dernier commit de fusion, montre ce qui va être retiré, demande
+confirmation, pose un tag `avant-rollback-<horodatage>` puis ramène la production à
+son état antérieur.
+
+```bash
+php bin/console git:rollback
+```
+
+L'opération reste réversible grâce au tag. En revanche, seul ce qui est suivi par Git
+revient en arrière : les dépendances copiées par `git:deps` restent dans la version
+déployée. Pour une fusion **non terminée**, c'est `git:abort` qu'il faut.
+
+### `git:log` — quelle version est en production
+
+Liste les commits de fusion, c'est-à-dire les déploiements, du plus récent au plus
+ancien. Le dernier commit du dépôt est rappelé à part, car il peut être postérieur
+(un `Delta prod`).
+
+```bash
+php bin/console git:log
+php bin/console git:log 30
+```
+
+| Paramètre | Effet |
+|---|---|
+| `limit` (optionnel) | Nombre de déploiements affichés. Par défaut : `10`. |
+
+## Qui tourne où
+
+| | Emplacement | Se lance depuis là |
+|---|---|---|
+| **A** | poste de dév | `git:pack` |
+| **B** | dossier décompressé sur le serveur | `git:remote`, `git:preview`, `git:push`, `git:baseline`, `git:deps` |
+| **C** | dépôt relais *bare* (`HOST_REMOTE_DIR`) | rien — c'est une destination |
+| **D** | racine de la prod (`HOST_TARGET_DIR`) | `git:check`, `git:diff`, `git:merge`, `git:audit`, `git:abort`, `git:rollback`, `git:log` |
+
+Chaque commande travaille dans le dossier d'où on la lance, à deux exceptions près
+qui se lancent depuis **B** mais écrivent dans **D** : `git:deps`, qui copie les
+dépendances, et `git:baseline`, parce qu'une prod encore vierge n'a pas de
+`bin/console` à exécuter.
+
 ## Premier déploiement
 
-La production n'a pas encore de dépôt Git. Une seule fois, à la main sur le serveur :
-
 ```bash
-cd /chemin/vers/la/prod
-git init
-git add -A
-git commit -m "Baseline prod"
-git remote add mon-relais "/chemin/vers/le/relais"
-git fetch mon-relais
-git merge mon-relais/main --allow-unrelated-histories
-```
+# A — poste de dév
+php bin/console git:pack       # archive de transfert
 
-`git:push` affiche ces commandes en fin d'exécution, avec vos chemins déjà
-substitués.
+# B — serveur, dans le dossier décompressé
+php bin/console git:remote     # y a-t-il un relais au bout de HOST_REMOTE_DIR ?
+php bin/console git:preview    # relecture de ce qui partirait
+php bin/console git:push       # crée le relais au besoin, et envoie
+php bin/console git:baseline   # prépare la prod (agit sur D)
+php bin/console git:deps       # copie vendor/ et node_modules/ vers D
 
-Les déploiements suivants se résument à :
-
-```bash
-# poste de dév
-php bin/console git:push
-
-# production
-php bin/console git:deps
+# D — production
+cd D:/inetpub/monprojet
+php bin/console git:check      # contrôle de l'environnement
+php bin/console git:diff       # relecture de ce qui va changer
 php bin/console git:merge
-php bin/console git:audit   # seulement s'il y a eu des conflits
+php bin/console git:audit      # seulement s'il y a eu des conflits
 ```
+
+`git:baseline` ne sert qu'une fois : les déploiements suivants reprennent la même
+séquence sans elle.
+
+En cas de problème : `git:abort` pendant une fusion en conflit, `git:rollback` une
+fois la fusion terminée.
+
+## À plusieurs sur le même relais
+
+Le relais est un dépôt *bare* : il n'a pas de copie de travail, donc il ne fusionne
+jamais rien. Il accepte une référence ou il la refuse. **Une divergence entre deux
+postes de dév ne peut pas l'abîmer.**
+
+Si un collègue a déjà poussé et que votre archive ne descend pas de son commit, le
+push est refusé :
+
+```
+ ! [rejected]        HEAD -> main (non-fast-forward)
+```
+
+Le refus est atomique : le relais reste exactement dans l'état où il était, sans rien
+garder de la tentative. La production peut donc continuer à déployer ce qui s'y
+trouve déjà — le blocage d'un poste n'immobilise pas le déploiement.
+
+`git:preview`, lancé dans le dossier décompressé, annonce ce refus **avant** qu'il ne
+se produise : il compte les commits présents sur le relais et absents de la copie, et
+recommande de repartir d'une archive à jour plutôt que de forcer.
+
+### La réconciliation se fait sur le poste de dév
+
+Vous récupérez le travail de votre collègue par votre dépôt habituel (GitHub, GitLab,
+un partage réseau…), vous résolvez là où vous avez vos outils, puis vous refaites un
+`git:pack`. Le push passe alors, et le relais contient les deux contributions.
+
+> **Ne fusionnez pas le relais dans le dossier décompressé.** Mécaniquement, ça
+> marche. Mais `git:merge` y appliquerait sa protection contre les suppressions —
+> conçue pour la production, où un fichier manquant coûte plus cher qu'un fichier
+> orphelin. Elle restaurerait silencieusement les fichiers que votre collègue avait
+> volontairement supprimés, avant de les repousser sur le relais.
+
+### Le délai est le vrai facteur de risque
+
+Le refus de push, lui, se règle en une commande. Les conflits, eux, grossissent avec
+l'attente, et à deux endroits :
+
+- **sur le poste de dév**, à la récupération du travail des autres — c'est du git
+  ordinaire, mais plus l'écart entre deux archives est grand, plus la fusion a de
+  chances de porter sur les mêmes fichiers ;
+- **en production**, entre un correctif appliqué directement sur le serveur et les
+  déploiements accumulés. Le correctif devient un commit `Delta prod` ; si le
+  déploiement suivant arrive après plusieurs versions d'écart, il touchera plus
+  probablement les mêmes lignes :
+
+```
+ligne A
+<<<<<<< HEAD
+HOTFIX prod
+=======
+ligne B modifiée v3
+>>>>>>> relais/main
+ligne C
+```
+
+D'où la règle qui vaut pour les deux : packez depuis une branche à jour, et déployez
+souvent. Un déploiement fréquent est un déploiement sans histoire.
 
 ## Verbosité
 
@@ -230,6 +549,7 @@ contre les suppressions. Comptez environ deux minutes.
 ## Prérequis
 
 - PHP 8.1 ou supérieur
+- l'extension PHP `zip` (pour `git:pack`)
 - Symfony 6.4 ou 7.x
 - `git` accessible dans le `PATH`, côté dév **et** côté production
 
