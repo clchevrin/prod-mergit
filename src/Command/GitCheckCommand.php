@@ -120,7 +120,8 @@ final class GitCheckCommand extends AbstractGitCommand
             $this->finishProcess('présent');
         } else {
             $this->finishProcess('absent');
-            $io->writeln('     Côté dév, « git:push » le créera. Côté prod, lancez « git:baseline ».');
+            $io->writeln('     Dans la copie décompressée, « git:remote » ou « git:push » le créera.');
+            $io->writeln('     Pour la prod, c’est « git:baseline » — lancée depuis la copie décompressée.');
         }
 
         // --- 4. Le relais existe-t-il réellement ? -------------------------------

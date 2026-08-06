@@ -82,7 +82,7 @@ final class GitDepsCommand extends AbstractGitCommand
      */
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
-        $io         = $this->initIo($input, $output);
+        $io = $this->initIo($input, $output);
         $filesystem = new Filesystem();
 
         $io->title('Copie des dépendances vers la prod');

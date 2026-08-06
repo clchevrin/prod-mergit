@@ -147,7 +147,7 @@ final class GitRemoteCommand extends AbstractGitCommand
         $name = $this->resolveRemoteName($input->getArgument('name'));
         $this->doSomethingTitle("Remote « {$name} »:");
         $this->startProcess();
-        $existing    = $this->git(['remote', 'get-url', $name]);
+        $existing = $this->git(['remote', 'get-url', $name]);
         $previousUrl = $existing->isSuccessful() ? trim($existing->getOutput()) : null;
         $this->advanceProcess();
 

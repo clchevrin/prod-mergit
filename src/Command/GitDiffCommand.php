@@ -54,9 +54,6 @@ use Symfony\Component\Console\Output\OutputInterface;
 )]
 final class GitDiffCommand extends AbstractGitCommand
 {
-    /** Nombre maximum de chemins affichés par catégorie avant troncature. */
-    private const MAX_LISTED = 40;
-
     /**
      * Déclare l'argument « name ».
      */
@@ -153,22 +150,7 @@ final class GitDiffCommand extends AbstractGitCommand
         $args   = $hasHead
             ? ['diff', '--name-status', ...$range]
             : ['show', '--name-status', '--pretty=format:', 'FETCH_HEAD'];
-        $status = $this->lines($this->git($args)->getOutput());
-
-        /** @var array{A: list<string>, M: list<string>, D: list<string>, R: list<string>} $changes */
-        $changes = ['A' => [], 'M' => [], 'D' => [], 'R' => []];
-        foreach ($status as $line) {
-            $parts = preg_split('/\t/', $line) ?: [];
-            $code  = substr((string) ($parts[0] ?? ''), 0, 1);
-            $path  = $parts[1] ?? null;
-            if (null === $path || !isset($changes[$code])) {
-                continue;
-            }
-            // Un renommage porte l'ancien ET le nouveau chemin.
-            $changes[$code][] = 'R' === $code && isset($parts[2])
-                ? "{$path} → {$parts[2]}"
-                : $path;
-        }
+        $changes = $this->classifyChanges($this->lines($this->git($args)->getOutput()));
 
         $total = array_sum(array_map('count', $changes));
         if (0 === $total) {
@@ -207,25 +189,5 @@ final class GitDiffCommand extends AbstractGitCommand
         $io->newLine();
 
         return Command::SUCCESS;
-    }
-
-    /**
-     * Tronque une liste trop longue pour rester lisible en console.
-     *
-     * @param list<string> $items
-     *
-     * @return list<string> La liste, éventuellement écourtée d'une ligne de résumé.
-     */
-    private function truncate(array $items): array
-    {
-        if (count($items) <= self::MAX_LISTED) {
-            return $items;
-        }
-
-        $shown     = array_slice($items, 0, self::MAX_LISTED);
-        $remaining = count($items) - self::MAX_LISTED;
-        $shown[]   = "… et {$remaining} autre(s)";
-
-        return $shown;
     }
 }

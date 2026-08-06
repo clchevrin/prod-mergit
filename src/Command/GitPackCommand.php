@@ -89,7 +89,7 @@ final class GitPackCommand extends AbstractGitCommand
     private const FLUSH_EVERY = 2000;
 
     /** Nombre maximum d'éléments écartés affichés avant troncature. */
-    private const MAX_LISTED = 20;
+    private const MAX_SKIPPED = 20;
 
     /**
      * Déclare l'argument « destination ».
@@ -219,11 +219,27 @@ final class GitPackCommand extends AbstractGitCommand
         $this->reportSkipped($scan['archives'], 'Archives précédentes ignorées (elles auraient gonflé celle-ci)');
 
         $io->success('Archive prête à être transportée sur le serveur.');
+
         $this->doSomethingTitle('Étapes suivantes:');
+        $io->writeln("  1. déposer « " . basename($archivePath) . " » sur le serveur et le décompresser");
+        $io->newLine();
+
+        $io->writeln("  2. depuis le dossier « {$rootName} » décompressé :");
         $io->writeln([
-            "  1. déposer « " . basename($archivePath) . " » sur le serveur et le décompresser",
-            "  2. depuis le dossier « {$rootName} » décompressé : php bin/console git:push",
-            '  3. depuis la prod : php bin/console git:check, git:deps, git:diff, git:merge',
+            '       php bin/console git:remote     # où en est le relais ?',
+            '       php bin/console git:preview    # ce qui partirait',
+            '       php bin/console git:push       # envoi vers le relais',
+            '       php bin/console git:baseline   # seulement si la prod n’a pas encore de .git',
+            '       php bin/console git:deps       # copie de vendor/ et node_modules/ vers la prod',
+        ]);
+        $io->newLine();
+
+        $io->writeln('  3. depuis la prod :');
+        $io->writeln([
+            '       php bin/console git:check      # contrôle de l’environnement',
+            '       php bin/console git:diff       # ce que la fusion apporterait',
+            '       php bin/console git:merge      # application',
+            '       php bin/console git:audit      # seulement en cas de conflit',
         ]);
         $io->newLine();
 
@@ -365,9 +381,9 @@ final class GitPackCommand extends AbstractGitCommand
             return;
         }
 
-        $shown = \array_slice($items, 0, self::MAX_LISTED);
-        if (count($items) > self::MAX_LISTED) {
-            $shown[] = '… et ' . (count($items) - self::MAX_LISTED) . ' autre(s)';
+        $shown = \array_slice($items, 0, self::MAX_SKIPPED);
+        if (count($items) > self::MAX_SKIPPED) {
+            $shown[] = '… et ' . (count($items) - self::MAX_SKIPPED) . ' autre(s)';
         }
         $io->listing($shown);
     }

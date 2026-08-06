@@ -135,23 +135,58 @@ php bin/console list git
 
 ### Variables d'environnement
 
-Les deux variables sont **obligatoires**. Elles se déclarent dans le `.env.local` de
-chaque environnement — jamais dans un fichier versionné, puisque les chemins sont
-propres à chaque machine.
+Les deux variables se déclarent dans le `.env.local` — jamais dans un fichier
+versionné, puisque les chemins sont propres à chaque machine.
 
 | Variable | Rôle | Exemple |
 |---|---|---|
-| `HOST_REMOTE_DIR` | Emplacement du dépôt relais *bare*. Créé automatiquement au premier `git:push`. | `C:/git/relais-monprojet` |
-| `HOST_TARGET_DIR` | Racine de la production, destination de `git:deps`. | `D:/inetpub/monprojet` |
+| `HOST_REMOTE_DIR` | Emplacement du dépôt relais *bare* (**C**). Créé au premier `git:push`. | `C:/git/relais-monprojet` |
+| `HOST_TARGET_DIR` | Racine de la production (**D**), destination de `git:deps` et cible de `git:baseline`. | `D:/inetpub/monprojet` |
+
+Elles ne sont pas toutes nécessaires partout :
+
+| Emplacement | `HOST_REMOTE_DIR` | `HOST_TARGET_DIR` |
+|---|---|---|
+| **A** — poste de dév | inutile | inutile |
+| **B** — dossier décompressé | **obligatoire** | **obligatoire** |
+| **D** — production | **obligatoire** | facultative |
+
+Sur **A**, seul `git:pack` s'exécute et il n'a besoin d'aucune des deux : le
+`.env.local` du poste de dév peut rester tel quel. Sur **B**, les deux sont
+indispensables — `HOST_REMOTE_DIR` pour pousser vers le relais, `HOST_TARGET_DIR`
+parce que `git:baseline` et `git:deps` visent la production. Sur **D**, seule
+`HOST_REMOTE_DIR` sert réellement ; `HOST_TARGET_DIR` n'y est lue que par `git:check`,
+qui vérifie que le dossier existe.
 
 > **Le point qui casse tout si on le rate :** `HOST_REMOTE_DIR` doit désigner **le
-> même dépôt** vu du poste de dév et vu de la production. Un chemin qui diverge
-> entre les deux `.env.local` est la panne la plus fréquente. `git:merge` la détecte
-> et l'annonce explicitement.
+> même dépôt** vu de **B** et vu de **D**. Un chemin qui diverge entre les deux
+> `.env.local` est la panne la plus fréquente. `git:check`, `git:merge` et
+> `git:remote` la détectent et l'annoncent explicitement.
 
 Un relais correspond à **un projet** : `HOST_REMOTE_DIR` pointe directement sur le
 dépôt bare, pas sur un dossier qui en contiendrait plusieurs. Pour déployer deux
 projets, prévoyez deux chemins distincts.
+
+### Récapitulatif de mise en place
+
+Le bundle doit être installé et activé dans **deux** applications : celle du poste de
+dév — qui devient la copie décompressée **B** après transfert — et celle de la
+production **D**. Comme `git:pack` embarque `vendor/`, le bundle arrive de lui-même
+dans **B** ; en **D**, il arrive par `git:deps`.
+
+| | À faire | Une fois pour toutes |
+|---|---|---|
+| **A** | `composer require`, activer le bundle dans `config/bundles.php` | oui |
+| **B** | renseigner `HOST_REMOTE_DIR` et `HOST_TARGET_DIR` dans le `.env.local` | à refaire si le `.env.local` n'est pas transporté |
+| **D** | renseigner `HOST_REMOTE_DIR` dans le `.env.local`, activer le bundle | oui |
+
+Le `.env.local` de **B** n'est pas celui de **A** : s'il est ignoré par git, il ne
+part pas forcément dans l'archive. Vérifiez-le après chaque décompression — c'est
+`git:check` qui le dit le plus vite.
+
+Une production encore vierge n'a ni `vendor/` ni `bin/console` : `git:baseline` la
+peuple depuis le relais et `git:deps` y dépose les dépendances, tous deux lancés
+depuis **B**. Ce n'est qu'ensuite que **D** peut exécuter ses propres commandes.
 
 ## Les commandes
 

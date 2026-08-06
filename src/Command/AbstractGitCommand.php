@@ -40,6 +40,9 @@ use Symfony\Component\Process\Process;
  */
 abstract class AbstractGitCommand extends Command
 {
+    /** Nombre maximum de chemins affichés par catégorie avant troncature. */
+    protected const MAX_LISTED = 40;
+
     /** Style de sortie de l'exécution courante (initialisé via {@see self::initIo()}). */
     protected ?SymfonyStyle $io = null;
 
@@ -254,6 +257,61 @@ abstract class AbstractGitCommand extends Command
     protected function lines(string $output): array
     {
         return array_values(array_filter(explode("\n", trim($output))));
+    }
+
+    /**
+     * Classe une sortie « git diff --name-status » par nature de changement.
+     *
+     * Le format est le même quel que soit le sens de la comparaison : « git:diff »
+     * l'utilise pour ce que la fusion apporterait en prod, « git:preview » pour ce
+     * que le push déposerait sur le relais.
+     *
+     * @param list<string> $status Lignes brutes renvoyées par git.
+     *
+     * @return array{A: list<string>, M: list<string>, D: list<string>, R: list<string>}
+     *         Chemins classés en ajouts, modifications, suppressions et renommages.
+     */
+    protected function classifyChanges(array $status): array
+    {
+        /** @var array{A: list<string>, M: list<string>, D: list<string>, R: list<string>} $changes */
+        $changes = ['A' => [], 'M' => [], 'D' => [], 'R' => []];
+
+        foreach ($status as $line) {
+            $parts = preg_split('/\t/', $line) ?: [];
+            $code  = substr((string) ($parts[0] ?? ''), 0, 1);
+            $path  = $parts[1] ?? null;
+
+            if (null === $path || !isset($changes[$code])) {
+                continue;
+            }
+
+            // Un renommage porte l'ancien ET le nouveau chemin.
+            $changes[$code][] = 'R' === $code && isset($parts[2])
+                ? "{$path} → {$parts[2]}"
+                : $path;
+        }
+
+        return $changes;
+    }
+
+    /**
+     * Tronque une liste trop longue pour rester lisible en console.
+     *
+     * @param list<string> $items Liste à afficher.
+     *
+     * @return list<string> La liste, éventuellement écourtée d'une ligne de résumé.
+     */
+    protected function truncate(array $items): array
+    {
+        if (count($items) <= self::MAX_LISTED) {
+            return $items;
+        }
+
+        $shown     = array_slice($items, 0, self::MAX_LISTED);
+        $remaining = count($items) - self::MAX_LISTED;
+        $shown[]   = "… et {$remaining} autre(s)";
+
+        return $shown;
     }
 
     /** Démarre l'indicateur de progression (spinner). */

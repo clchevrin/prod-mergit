@@ -57,9 +57,6 @@ use Symfony\Component\Console\Output\OutputInterface;
 )]
 final class GitPreviewCommand extends AbstractGitCommand
 {
-    /** Nombre maximum de chemins affichés par catégorie avant troncature. */
-    private const MAX_LISTED = 40;
-
     /**
      * Déclare l'argument « name ».
      */
@@ -88,9 +85,12 @@ final class GitPreviewCommand extends AbstractGitCommand
         if (!is_dir($this->projectDir . '/.git')) {
             $io->error(
                 "Ce dossier n'est pas un dépôt git : il n'y a rien à comparer.\n\n"
-                . "L'archive de « git:pack » embarque le .git du poste de dév ; s'il manque ici, "
-                . "c'est que la décompression est incomplète. « git:push » créerait alors un "
-                . "historique neuf, et la prod se retrouverait avec des histoires non liées.",
+                . "  php bin/console git:remote\n\n"
+                . "réinitialise le dépôt et le branche sur le relais. Attention toutefois : le\n"
+                . "dépôt repart alors d'un historique neuf, sans lien avec celui du relais. Si\n"
+                . "celui-ci a déjà reçu des commits, « git:push » sera refusé (non fast-forward).\n\n"
+                . "Le plus sûr reste de repartir d'une archive « git:pack » complète : elle embarque\n"
+                . "le .git du poste de dév, et c'est lui qui rattache cette copie à l'historique du relais.",
             );
 
             return Command::FAILURE;
@@ -178,20 +178,7 @@ final class GitPreviewCommand extends AbstractGitCommand
             }
         }
 
-        /** @var array{A: list<string>, M: list<string>, D: list<string>, R: list<string>} $changes */
-        $changes = ['A' => [], 'M' => [], 'D' => [], 'R' => []];
-        foreach ($status as $line) {
-            $parts = preg_split('/\t/', $line) ?: [];
-            $code  = substr((string) ($parts[0] ?? ''), 0, 1);
-            $path  = $parts[1] ?? null;
-            if (null === $path || !isset($changes[$code])) {
-                continue;
-            }
-            // Un renommage porte l'ancien ET le nouveau chemin.
-            $changes[$code][] = 'R' === $code && isset($parts[2])
-                ? "{$path} → {$parts[2]}"
-                : $path;
-        }
+        $changes = $this->classifyChanges($status);
 
         $total = array_sum(array_map('count', $changes));
         if (0 === $total) {
@@ -279,25 +266,5 @@ final class GitPreviewCommand extends AbstractGitCommand
             );
             $io->listing($this->truncate($incoming));
         }
-    }
-
-    /**
-     * Tronque une liste trop longue pour rester lisible en console.
-     *
-     * @param list<string> $items
-     *
-     * @return list<string> La liste, éventuellement écourtée d'une ligne de résumé.
-     */
-    private function truncate(array $items): array
-    {
-        if (count($items) <= self::MAX_LISTED) {
-            return $items;
-        }
-
-        $shown     = array_slice($items, 0, self::MAX_LISTED);
-        $remaining = count($items) - self::MAX_LISTED;
-        $shown[]   = "… et {$remaining} autre(s)";
-
-        return $shown;
     }
 }
