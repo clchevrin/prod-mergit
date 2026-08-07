@@ -73,7 +73,7 @@ use ZipArchive;
  *   - `-v`   : affiche en plus les éléments écartés, un par un.
  */
 #[AsCommand(
-    name: 'git:pack',
+    name: 'mergit:pack',
     description: "Archive le projet entier dans un zip prêt à être transporté sur le serveur.",
 )]
 final class GitPackCommand extends AbstractGitCommand

@@ -49,7 +49,7 @@ use Symfony\Component\Console\Output\OutputInterface;
  *   - pour défaire une fusion déjà terminée, ce n'est pas elle mais « git:rollback ».
  */
 #[AsCommand(
-    name: 'git:abort',
+    name: 'mergit:abort',
     description: "Abandonne la fusion en cours et remet les fichiers dans leur état d'avant.",
 )]
 final class GitAbortCommand extends AbstractGitCommand

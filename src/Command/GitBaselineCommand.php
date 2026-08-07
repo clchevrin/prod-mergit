@@ -72,7 +72,7 @@ use Symfony\Component\Console\Output\OutputInterface;
  * « git:merge » qu'il faut lancer, depuis la prod.
  */
 #[AsCommand(
-    name: 'git:baseline',
+    name: 'mergit:baseline',
     description: "Prépare la prod au premier déploiement : dépôt, commit de référence et remote vers le relais.",
 )]
 final class GitBaselineCommand extends AbstractGitCommand

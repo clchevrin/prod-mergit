@@ -52,7 +52,7 @@ use Symfony\Component\Console\Output\OutputInterface;
  * dans un script.
  */
 #[AsCommand(
-    name: 'git:check',
+    name: 'mergit:check',
     description: "Contrôle l'environnement de déploiement et signale les anomalies, sans rien appliquer.",
 )]
 final class GitCheckCommand extends AbstractGitCommand

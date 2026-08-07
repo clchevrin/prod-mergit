@@ -53,7 +53,7 @@ use Symfony\Component\Console\Output\OutputInterface;
  * qu'il faut mais « git:abort ».
  */
 #[AsCommand(
-    name: 'git:rollback',
+    name: 'mergit:rollback',
     description: "Annule la dernière fusion et remet la prod dans l'état qui la précédait.",
 )]
 final class GitRollbackCommand extends AbstractGitCommand

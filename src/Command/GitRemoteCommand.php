@@ -48,7 +48,7 @@ use Symfony\Component\Console\Output\OutputInterface;
  *   - `-vv` : affiche aussi la sortie brute de chaque commande `git`.
  */
 #[AsCommand(
-    name: 'git:remote',
+    name: 'mergit:remote',
     description: "Branche la copie décompressée sur le relais : remote posé sur HOST_REMOTE_DIR.",
 )]
 final class GitRemoteCommand extends AbstractGitCommand

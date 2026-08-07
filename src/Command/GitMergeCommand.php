@@ -52,7 +52,7 @@ use Symfony\Component\Console\Output\OutputInterface;
  * supprime un fichier qui existait des deux côtés.
  */
 #[AsCommand(
-    name: 'git:merge',
+    name: 'mergit:merge',
     description: "Reconnecte si besoin, récupère le relais et fusionne dans la prod (sans suppression par défaut).",
 )]
 final class GitMergeCommand extends AbstractGitCommand

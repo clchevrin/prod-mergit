@@ -61,7 +61,7 @@ use Symfony\Component\Console\Output\OutputInterface;
  *   HOST_TARGET_DIR : emplacement de la prod, repris dans les instructions finales.
  */
 #[AsCommand(
-    name: 'git:push',
+    name: 'mergit:push',
     description: "Commit le code (gitignore respecté) et le pousse vers le dépôt relais local.",
 )]
 final class GitPushCommand extends AbstractGitCommand

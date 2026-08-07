@@ -35,7 +35,7 @@ use Symfony\Component\Console\Output\OutputInterface;
  * Tant qu'il reste des marqueurs, on relance l'audit après chaque résolution.
  */
 #[AsCommand(
-    name: 'git:audit',
+    name: 'mergit:audit',
     description: "Liste les conflits restants par fichier ; si tout est résolu, finalise le commit de fusion.",
 )]
 final class GitAuditCommand extends AbstractGitCommand

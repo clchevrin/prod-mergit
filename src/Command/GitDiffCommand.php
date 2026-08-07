@@ -49,7 +49,7 @@ use Symfony\Component\Console\Output\OutputInterface;
  *   - `-v`   : affiche en plus chaque commande `git` exécutée.
  */
 #[AsCommand(
-    name: 'git:diff',
+    name: 'mergit:diff',
     description: "Affiche les commits et les fichiers que la prochaine fusion apporterait en prod.",
 )]
 final class GitDiffCommand extends AbstractGitCommand

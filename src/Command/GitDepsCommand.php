@@ -52,7 +52,7 @@ use Symfony\Component\Filesystem\Filesystem;
  *   HOST_TARGET_DIR : emplacement de la prod (destination de la copie).
  */
 #[AsCommand(
-    name: 'git:deps',
+    name: 'mergit:deps',
     description: "Copie les dossiers de dépendances (vendor, node_modules) vers la prod, hors git.",
 )]
 final class GitDepsCommand extends AbstractGitCommand

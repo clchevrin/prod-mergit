@@ -52,7 +52,7 @@ use Symfony\Component\Console\Output\OutputInterface;
  *   - `-v`   : affiche en plus chaque commande `git` exécutée.
  */
 #[AsCommand(
-    name: 'git:preview',
+    name: 'mergit:preview',
     description: "Compare le dossier décompressé au relais et détaille ce que « git:push » enverrait.",
 )]
 final class GitPreviewCommand extends AbstractGitCommand

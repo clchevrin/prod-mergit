@@ -41,7 +41,7 @@ use Symfony\Component\Console\Output\OutputInterface;
  * sur le serveur).
  */
 #[AsCommand(
-    name: 'git:log',
+    name: 'mergit:log',
     description: "Liste les déploiements appliqués en prod, du plus récent au plus ancien.",
 )]
 final class GitLogCommand extends AbstractGitCommand
