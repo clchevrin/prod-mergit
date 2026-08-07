@@ -57,7 +57,7 @@ use ZipArchive;
  * Contenu
  * -------
  * Tout est embarqué, sans exception : le code, « vendor/ », « node_modules/ » et
- * « .git ». Le .git a son importance — c'est lui qui permet à « git:push », lancé
+ * « .git ». Le .git a son importance — c'est lui qui permet à « mergit:push », lancé
  * depuis le dossier décompressé, de repartir de l'historique existant au lieu d'en
  * recréer un neuf à chaque transfert (ce qui obligerait ensuite chaque fusion à
  * accepter des histoires non liées).
@@ -226,20 +226,20 @@ final class GitPackCommand extends AbstractGitCommand
 
         $io->writeln("  2. depuis le dossier « {$rootName} » décompressé :");
         $io->writeln([
-            '       php bin/console git:remote     # où en est le relais ?',
-            '       php bin/console git:preview    # ce qui partirait',
-            '       php bin/console git:push       # envoi vers le relais',
-            '       php bin/console git:baseline   # seulement si la prod n’a pas encore de .git',
-            '       php bin/console git:deps       # copie de vendor/ et node_modules/ vers la prod',
+            '       php bin/console mergit:remote     # où en est le relais ?',
+            '       php bin/console mergit:preview    # ce qui partirait',
+            '       php bin/console mergit:push       # envoi vers le relais',
+            '       php bin/console mergit:baseline   # seulement si la prod n’a pas encore de .git',
+            '       php bin/console mergit:deps       # copie de vendor/ et node_modules/ vers la prod',
         ]);
         $io->newLine();
 
         $io->writeln('  3. depuis la prod :');
         $io->writeln([
-            '       php bin/console git:check      # contrôle de l’environnement',
-            '       php bin/console git:diff       # ce que la fusion apporterait',
-            '       php bin/console git:merge      # application',
-            '       php bin/console git:audit      # seulement en cas de conflit',
+            '       php bin/console mergit:check      # contrôle de l’environnement',
+            '       php bin/console mergit:diff       # ce que la fusion apporterait',
+            '       php bin/console mergit:merge      # application',
+            '       php bin/console mergit:audit      # seulement en cas de conflit',
         ]);
         $io->newLine();
 

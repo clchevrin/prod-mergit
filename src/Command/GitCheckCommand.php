@@ -31,10 +31,10 @@ use Symfony\Component\Console\Output\OutputInterface;
  * La panne la plus fréquente de ce flux est une divergence de HOST_REMOTE_DIR entre
  * le poste de dév et la production : les deux .env.local désignent des chemins
  * différents, et le relais poussé d'un côté n'est pas celui lu de l'autre. Sans
- * cette commande, l'anomalie n'apparaît qu'au milieu de « git:merge », donc sur le
+ * cette commande, l'anomalie n'apparaît qu'au milieu de « mergit:merge », donc sur le
  * serveur, en pleine opération.
  *
- * « git:check » réunit tous ces contrôles au même endroit et n'applique rien : elle
+ * « mergit:check » réunit tous ces contrôles au même endroit et n'applique rien : elle
  * se contente de lire. Le seul écrit qu'elle produit est un « fetch » vers FETCH_HEAD,
  * qui ne touche ni les fichiers du projet ni la configuration du dépôt.
  *
@@ -120,8 +120,8 @@ final class GitCheckCommand extends AbstractGitCommand
             $this->finishProcess('présent');
         } else {
             $this->finishProcess('absent');
-            $io->writeln('     Dans la copie décompressée, « git:remote » ou « git:push » le créera.');
-            $io->writeln('     Pour la prod, c’est « git:baseline » — lancée depuis la copie décompressée.');
+            $io->writeln('     Dans la copie décompressée, « mergit:remote » ou « mergit:push » le créera.');
+            $io->writeln('     Pour la prod, c’est « mergit:baseline » — lancée depuis la copie décompressée.');
         }
 
         // --- 4. Le relais existe-t-il réellement ? -------------------------------
@@ -134,7 +134,7 @@ final class GitCheckCommand extends AbstractGitCommand
             } else {
                 $this->finishProcess('');
                 $problems[] = "Aucun dépôt git valide au chemin du relais : {$relayDir}. "
-                    . "Soit le premier « git:push » n'a pas encore eu lieu, soit HOST_REMOTE_DIR diverge entre dév et prod.";
+                    . "Soit le premier « mergit:push » n'a pas encore eu lieu, soit HOST_REMOTE_DIR diverge entre dév et prod.";
                 $io->writeln("   - relais : <error>introuvable ou invalide ({$relayDir})</error>");
             }
         }
@@ -178,12 +178,12 @@ final class GitCheckCommand extends AbstractGitCommand
                 $conflicts = $this->lines($this->git(['diff', '--name-only', '--diff-filter=U'])->getOutput());
                 $this->finishProcess('');
                 $problems[] = [] === $conflicts
-                    ? "Une fusion est en cours mais plus aucun conflit ne subsiste : finalisez-la avec « git:audit », ou abandonnez-la avec « git:abort »."
-                    : count($conflicts) . " fichier(s) encore en conflit : résolvez-les puis lancez « git:audit », ou abandonnez avec « git:abort ».";
+                    ? "Une fusion est en cours mais plus aucun conflit ne subsiste : finalisez-la avec « mergit:audit », ou abandonnez-la avec « mergit:abort »."
+                    : count($conflicts) . " fichier(s) encore en conflit : résolvez-les puis lancez « mergit:audit », ou abandonnez avec « mergit:abort ».";
                 $io->writeln('   - fusion : <error>en cours, non finalisée</error>');
             } elseif ($dirty) {
                 $this->finishProcess('modifications locales non commitées');
-                $io->writeln('     Elles seront enregistrées automatiquement sous « Delta prod » au prochain « git:merge ».');
+                $io->writeln('     Elles seront enregistrées automatiquement sous « Delta prod » au prochain « mergit:merge ».');
             } else {
                 $this->finishProcess('propre, aucune fusion en suspens');
             }

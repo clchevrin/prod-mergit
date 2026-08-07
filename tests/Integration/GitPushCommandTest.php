@@ -93,7 +93,7 @@ final class GitPushCommandTest extends GitWorkspaceTestCase
         self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
 
         // C'est la promesse centrale du paquet : le code part par git, les grosses
-        // dépendances sont transférées à part par git:deps.
+        // dépendances sont transférées à part par mergit:deps.
         $listing = $this->git(['ls-tree', '-r', '--name-only', 'main'], $relay)->getOutput();
         self::assertStringContainsString('src/App.php', $listing);
         self::assertStringNotContainsString('vendor/enorme.txt', $listing);

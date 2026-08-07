@@ -28,7 +28,7 @@ use Symfony\Component\Console\Output\OutputInterface;
  * Pourquoi cette commande
  * -----------------------
  * Le paquet est prudent AVANT la fusion (les suppressions sont bloquées par défaut,
- * « git:diff » permet de relire). Il ne l'était pas APRÈS : une fois « git:merge »
+ * « mergit:diff » permet de relire). Il ne l'était pas APRÈS : une fois « mergit:merge »
  * terminé, plus rien ne permettait de revenir en arrière alors que l'historique git
  * contient précisément ce qu'il faut pour le faire. Sur une production coupée du
  * réseau, qu'on ne peut pas restaurer d'un clic, ce filet manquait.
@@ -45,12 +45,12 @@ use Symfony\Component\Console\Output\OutputInterface;
  * Limite à connaître
  * ------------------
  * Seul ce qui est suivi par git revient en arrière. Les dépendances copiées par
- * « git:deps » (vendor/, node_modules/) sont hors git : elles restent dans la version
+ * « mergit:deps » (vendor/, node_modules/) sont hors git : elles restent dans la version
  * qui vient d'être déployée. Si le retour arrière porte sur un changement de version
- * de dépendances, il faut aussi relancer « git:deps » depuis un poste de dév aligné.
+ * de dépendances, il faut aussi relancer « mergit:deps » depuis un poste de dév aligné.
  *
  * En cas de fusion NON terminée (conflits en attente), ce n'est pas cette commande
- * qu'il faut mais « git:abort ».
+ * qu'il faut mais « mergit:abort ».
  */
 #[AsCommand(
     name: 'mergit:rollback',
@@ -77,12 +77,12 @@ final class GitRollbackCommand extends AbstractGitCommand
             return Command::FAILURE;
         }
 
-        // --- Étape 1 : une fusion inachevée doit être traitée par git:abort. -----
+        // --- Étape 1 : une fusion inachevée doit être traitée par mergit:abort. -----
         if ($this->git(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'])->isSuccessful()) {
             $io->error(
                 "Une fusion est encore en cours : il n'y a rien à annuler, il y a une fusion à terminer ou à abandonner.\n"
-                . "  - pour la terminer  : php bin/console git:audit\n"
-                . "  - pour l'abandonner : php bin/console git:abort",
+                . "  - pour la terminer  : php bin/console mergit:audit\n"
+                . "  - pour l'abandonner : php bin/console mergit:abort",
             );
 
             return Command::FAILURE;
@@ -124,7 +124,7 @@ final class GitRollbackCommand extends AbstractGitCommand
         ]);
 
         $io->warning(
-            "Les dépendances copiées par « git:deps » (vendor/, node_modules/) ne sont pas concernées :\n"
+            "Les dépendances copiées par « mergit:deps » (vendor/, node_modules/) ne sont pas concernées :\n"
             . "elles resteront dans la version actuellement déployée.",
         );
 
@@ -162,7 +162,7 @@ final class GitRollbackCommand extends AbstractGitCommand
 
         $io->success('Retour arrière effectué.');
         $io->writeln("Pour revenir sur cette décision : <comment>git reset --hard {$tag}</comment>");
-        $io->writeln('Pour redéployer : <comment>php bin/console git:diff</comment> puis <comment>php bin/console git:merge</comment>');
+        $io->writeln('Pour redéployer : <comment>php bin/console mergit:diff</comment> puis <comment>php bin/console mergit:merge</comment>');
         $io->newLine();
 
         return Command::SUCCESS;

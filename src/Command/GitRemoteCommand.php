@@ -33,13 +33,13 @@ use Symfony\Component\Console\Output\OutputInterface;
  * relais du serveur. Il arrive aussi qu'il n'y ait pas de `.git` du tout, supprimé
  * avant la mise en archive ou après la décompression.
  *
- * « git:remote » traite ces deux cas, et rien d'autre :
+ * « mergit:remote » traite ces deux cas, et rien d'autre :
  *   - dépôt présent → l'URL du remote est posée sur HOST_REMOTE_DIR ;
  *   - dépôt absent → le dépôt est réinitialisé sur « main », puis le remote ajouté.
  *
  * Elle ne commite pas, ne pousse pas, ne crée pas le relais. Elle dit au passage ce
  * qu'elle trouve au bout de HOST_REMOTE_DIR, ce qui oriente la suite : un relais déjà
- * peuplé se relit avec « git:preview », un relais absent sera créé par « git:push ».
+ * peuplé se relit avec « mergit:preview », un relais absent sera créé par « mergit:push ».
  *
  * Verbosité
  * ---------
@@ -92,7 +92,7 @@ final class GitRemoteCommand extends AbstractGitCommand
         }
 
         // --- Étape 3 : que trouve-t-on au bout de HOST_REMOTE_DIR ? -------------
-        // Rien n'est créé ici : le relais est l'affaire du premier « git:push ». On
+        // Rien n'est créé ici : le relais est l'affaire du premier « mergit:push ». On
         // se contente de nommer ce qu'on voit, parce que cela oriente la suite.
         $this->doSomethingTitle('Dépôt relais (bare):');
         $this->startProcess();
@@ -121,7 +121,7 @@ final class GitRemoteCommand extends AbstractGitCommand
                     : "présent, {$relayCommits} commit(s) sur « main » : {$remoteDir}",
             );
         } else {
-            $this->finishProcess("absent — « git:push » le créera : {$remoteDir}");
+            $this->finishProcess("absent — « mergit:push » le créera : {$remoteDir}");
         }
 
         // --- Étape 4 : le dépôt local, réinitialisé s'il a disparu. --------------
@@ -179,13 +179,13 @@ final class GitRemoteCommand extends AbstractGitCommand
         // --- Étape 6 : l'avertissement qui compte. ------------------------------
         // Un dépôt réinitialisé repart d'une histoire neuve. Si le relais a déjà reçu
         // des commits, git refusera le push : les deux histoires n'ont aucun ancêtre
-        // commun. Mieux vaut le dire ici que sur l'échec de « git:push ».
+        // commun. Mieux vaut le dire ici que sur l'échec de « mergit:push ».
         if ($reinitialised && $relayCommits > 0) {
             $io->warning(
                 "Le dépôt de ce dossier vient d'être recréé : son historique est neuf, sans lien avec\n"
-                . "celui du relais, qui compte déjà {$relayCommits} commit(s). « git:push » sera refusé\n"
+                . "celui du relais, qui compte déjà {$relayCommits} commit(s). « mergit:push » sera refusé\n"
                 . "(non fast-forward).\n\n"
-                . "Repartez d'une archive « git:pack » contenant le .git du poste de dév : c'est lui qui\n"
+                . "Repartez d'une archive « mergit:pack » contenant le .git du poste de dév : c'est lui qui\n"
                 . "rattache la copie à l'historique du relais.",
             );
 
@@ -195,8 +195,8 @@ final class GitRemoteCommand extends AbstractGitCommand
         $io->success("Le dossier courant est branché sur le relais « {$name} ».");
         $io->writeln(
             $relayExists && $relayCommits > 0
-                ? 'Pour relire ce qui partirait : <comment>php bin/console git:preview</comment>'
-                : 'Le relais est vide : <comment>php bin/console git:push</comment> y déposera tout le projet.',
+                ? 'Pour relire ce qui partirait : <comment>php bin/console mergit:preview</comment>'
+                : 'Le relais est vide : <comment>php bin/console mergit:push</comment> y déposera tout le projet.',
         );
         $io->newLine();
 

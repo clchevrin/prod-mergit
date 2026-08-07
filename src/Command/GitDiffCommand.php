@@ -30,15 +30,15 @@ use Symfony\Component\Console\Output\OutputInterface;
  * -----------------------
  * Tout l'intérêt de passer par git plutôt que par un copier-coller est de pouvoir
  * relire ce qui va changer. Encore faut-il pouvoir le faire sans avoir déjà appliqué
- * la fusion : « git:diff » répond à ce besoin. Elle se lance en prod, avant
- * « git:merge », et n'écrit rien dans le projet.
+ * la fusion : « mergit:diff » répond à ce besoin. Elle se lance en prod, avant
+ * « mergit:merge », et n'écrit rien dans le projet.
  *
  * Ce qu'elle montre
  * -----------------
  *   - les commits présents sur le relais et absents de la prod ;
  *   - les fichiers qui seraient ajoutés, modifiés ou renommés ;
- *   - les fichiers que le dév a supprimés, en rappelant que « git:merge » les
- *     restaure par défaut (il faut « git:merge --delete » pour les laisser partir).
+ *   - les fichiers que le dév a supprimés, en rappelant que « mergit:merge » les
+ *     restaure par défaut (il faut « mergit:merge --delete » pour les laisser partir).
  *
  * La récupération se fait vers FETCH_HEAD : ni la configuration du dépôt ni les
  * refs de suivi ne sont modifiées, et aucune fusion n'est amorcée.
@@ -80,7 +80,7 @@ final class GitDiffCommand extends AbstractGitCommand
         $io->title('Aperçu de la prochaine fusion');
 
         if (!is_dir($this->projectDir . '/.git')) {
-            $io->error("Ce dossier n'est pas un dépôt git : il n'y a rien à comparer. Côté prod, lancez d'abord « git:baseline ».");
+            $io->error("Ce dossier n'est pas un dépôt git : il n'y a rien à comparer. Côté prod, lancez d'abord « mergit:baseline ».");
 
             return Command::FAILURE;
         }
@@ -180,12 +180,12 @@ final class GitDiffCommand extends AbstractGitCommand
             $io->section('Suppressions demandées par le dév');
             $io->listing($this->truncate($changes['D']));
             $io->warning(
-                "Ces fichiers ne seront PAS supprimés : « git:merge » les restaure par défaut.\n"
-                . "Utilisez « git:merge --delete » pour laisser les suppressions se propager.",
+                "Ces fichiers ne seront PAS supprimés : « mergit:merge » les restaure par défaut.\n"
+                . "Utilisez « mergit:merge --delete » pour laisser les suppressions se propager.",
             );
         }
 
-        $io->writeln('Pour appliquer : <comment>php bin/console git:merge</comment>');
+        $io->writeln('Pour appliquer : <comment>php bin/console mergit:merge</comment>');
         $io->newLine();
 
         return Command::SUCCESS;

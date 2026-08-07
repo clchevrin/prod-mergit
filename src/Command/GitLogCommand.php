@@ -124,7 +124,7 @@ final class GitLogCommand extends AbstractGitCommand
 
             $total = trim($this->git(['rev-list', '--merges', '--count', 'HEAD'])->getOutput());
             if ('' !== $total && (int) $total > $limit) {
-                $io->writeln("   {$limit} déploiement(s) affiché(s) sur {$total}. Pour tout voir : <comment>php bin/console git:log {$total}</comment>");
+                $io->writeln("   {$limit} déploiement(s) affiché(s) sur {$total}. Pour tout voir : <comment>php bin/console mergit:log {$total}</comment>");
                 $io->newLine();
             }
         }
@@ -145,7 +145,7 @@ final class GitLogCommand extends AbstractGitCommand
 
         // --- Étape 4 : une fusion laissée en suspens doit être signalée. ---------
         if ($this->git(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'])->isSuccessful()) {
-            $io->warning("Une fusion est en cours et n'a pas été finalisée : « git:audit » pour la terminer, « git:abort » pour l'abandonner.");
+            $io->warning("Une fusion est en cours et n'a pas été finalisée : « mergit:audit » pour la terminer, « mergit:abort » pour l'abandonner.");
         }
 
         return Command::SUCCESS;

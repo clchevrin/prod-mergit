@@ -7,7 +7,7 @@
 #
 # C'est un enjeu direct pour ce paquet, dont le métier est justement de faire
 # des diff et des merge entre un poste de développement Windows et une
-# production Linux. Sans cette règle, git:merge remonterait des conflits sur
+# production Linux. Sans cette règle, mergit:merge remonterait des conflits sur
 # du code que personne n'a touché.
 #
 # text=auto : Git détecte les fichiers texte et les stocke en LF dans le dépôt.

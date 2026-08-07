@@ -262,8 +262,8 @@ abstract class AbstractGitCommand extends Command
     /**
      * Classe une sortie « git diff --name-status » par nature de changement.
      *
-     * Le format est le même quel que soit le sens de la comparaison : « git:diff »
-     * l'utilise pour ce que la fusion apporterait en prod, « git:preview » pour ce
+     * Le format est le même quel que soit le sens de la comparaison : « mergit:diff »
+     * l'utilise pour ce que la fusion apporterait en prod, « mergit:preview » pour ce
      * que le push déposerait sur le relais.
      *
      * @param list<string> $status Lignes brutes renvoyées par git.

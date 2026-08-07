@@ -41,12 +41,12 @@ use Symfony\Component\Console\Output\OutputInterface;
  * Elle ne gère que le côté SOURCE :
  *   1. elle commit l'état courant du projet en respectant le `.gitignore` : seul le
  *      CODE part par git. Les grosses dépendances (vendor/, node_modules/) en sont
- *      exclues et transférées à part par la commande « git:deps » ;
+ *      exclues et transférées à part par la commande « mergit:deps » ;
  *   2. elle pousse ce commit vers un dépôt relais local de type « bare », situé
  *      exactement à HOST_REMOTE_DIR (un relais par projet).
  *
- * Le côté CIBLE (fetch + merge dans la prod) est pris en charge par « git:merge »
- * et « git:audit », la mise en place initiale par « git:baseline ». La marche à
+ * Le côté CIBLE (fetch + merge dans la prod) est pris en charge par « mergit:merge »
+ * et « mergit:audit », la mise en place initiale par « mergit:baseline ». La marche à
  * suivre côté prod est rappelée en fin d'exécution, chemins déjà substitués.
  *
  * Verbosité
@@ -230,9 +230,9 @@ final class GitPushCommand extends AbstractGitCommand
     /**
      * Rappelle la marche à suivre côté prod, avec les chemins déjà substitués.
      *
-     * Une prod encore vierge passe d'abord par « git:baseline » ; ensuite, chaque
-     * déploiement enchaîne « git:check », « git:deps », « git:diff », « git:merge »
-     * et, en cas de conflit, « git:audit ».
+     * Une prod encore vierge passe d'abord par « mergit:baseline » ; ensuite, chaque
+     * déploiement enchaîne « mergit:check », « mergit:deps », « mergit:diff », « mergit:merge »
+     * et, en cas de conflit, « mergit:audit ».
      *
      * @param string $projectName Nom du remote/relais.
      * @param string $remoteDir   Chemin du dépôt relais (bare).
@@ -249,8 +249,8 @@ final class GitPushCommand extends AbstractGitCommand
 
         $this->doSomethingTitle('Depuis ce dossier-ci :');
         $io->writeln([
-            '  php bin/console git:baseline   # seulement si la prod n’a pas encore de .git',
-            '  php bin/console git:deps       # copie de vendor/ et node_modules/ vers la prod',
+            '  php bin/console mergit:baseline   # seulement si la prod n’a pas encore de .git',
+            '  php bin/console mergit:deps       # copie de vendor/ et node_modules/ vers la prod',
         ]);
         $io->writeln("  <comment>(baseline prépare {$targetDir} : dépôt, commit de référence et remote « {$projectName} » vers {$remoteDir})</comment>");
 
@@ -258,10 +258,10 @@ final class GitPushCommand extends AbstractGitCommand
         $this->doSomethingTitle('Puis, depuis la prod :');
         $io->writeln([
             "  cd \"{$targetDir}\"",
-            '  php bin/console git:check   # contrôle de l’environnement',
-            '  php bin/console git:diff    # relecture de ce qui va changer',
-            '  php bin/console git:merge   # application',
-            '  php bin/console git:audit   # seulement en cas de conflit',
+            '  php bin/console mergit:check   # contrôle de l’environnement',
+            '  php bin/console mergit:diff    # relecture de ce qui va changer',
+            '  php bin/console mergit:merge   # application',
+            '  php bin/console mergit:audit   # seulement en cas de conflit',
         ]);
         $io->newLine();
     }

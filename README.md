@@ -22,30 +22,30 @@ plupart travaillent sur ce même dossier — les deux exceptions sont signalées
  ────────────      ───────────────────           ─────────────    ──────────
  votre projet      copie posée à la main         HOST_REMOTE_DIR  HOST_TARGET_DIR
       │                    │                          │               │
-      ╞═══ git:pack ══════▶│                          │               │
+      ╞═══ mergit:pack ══════▶│                          │               │
       │    tout le dossier, .git compris              │               │
       │                    │                          │               │
-      │                    ├─── git:remote ──────────▶│               │
+      │                    ├─── mergit:remote ──────────▶│               │
       │                    │    branche le remote sur C ; réinit du .git
       │                    │                          │               │
-      │                    ├─── git:preview ─────────▶│               │
+      │                    ├─── mergit:preview ─────────▶│               │
       │                    │    ce que le push déposerait             │
       │                    │                          │               │
-      │                    ├─── git:push ────────────▶│               │
+      │                    ├─── mergit:push ────────────▶│               │
       │                    │    .gitignore respecté ; crée C au besoin
       │                    │                          │               │
-      │                    ├─── git:baseline ─────────┼──────────────▶│
+      │                    ├─── mergit:baseline ─────────┼──────────────▶│
       │                    │    une seule fois : D vide → clone de C ;
       │                    │    D en service → photographie de l'existant
       │                    │                          │               │
-      │                    ├─── git:deps ─────────────┼──────────────▶│
+      │                    ├─── mergit:deps ─────────────┼──────────────▶│
       │                    │    vendor/, node_modules/ — hors git
       │                    │                          │               │
-      │                    │                          │◀── git:diff ──┤
+      │                    │                          │◀── mergit:diff ──┤
       │                    │                          │   ce que la fusion
       │                    │                          │   apporterait │
       │                    │                          │               │
-      │                    │                          │◀── git:merge ─┤
+      │                    │                          │◀── mergit:merge ─┤
       │                    │                          │   fetch + fusion,
       │                    │                          │   sans suppression
 ```
@@ -54,22 +54,22 @@ Une fois la production dotée de son dépôt, les commandes de contrôle et de r
 lancent depuis **D**, et n'y touchent qu'à elle :
 
 ```
-   git:check ─── état de l'environnement, n'applique rien
+   mergit:check ─── état de l'environnement, n'applique rien
 
-   git:diff ──── ce que la fusion apporterait
+   mergit:diff ──── ce que la fusion apporterait
 
-   git:merge ─┬─ aucun conflit ──▶ fusion finalisée
+   mergit:merge ─┬─ aucun conflit ──▶ fusion finalisée
               │
               └─ conflit ────────▶ édition des fichiers, puis :
-                                     git:audit  compte les marqueurs et commite
-                                     git:abort  abandonne la fusion en cours
+                                     mergit:audit  compte les marqueurs et commite
+                                     mergit:abort  abandonne la fusion en cours
 
-   git:rollback ─ défait une fusion déjà commitée (tag de sauvegarde posé avant)
+   mergit:rollback ─ défait une fusion déjà commitée (tag de sauvegarde posé avant)
 
-   git:log ────── quels déploiements sont passés, du plus récent au plus ancien
+   mergit:log ────── quels déploiements sont passés, du plus récent au plus ancien
 ```
 
-Le transport se fait par une archive (`git:pack`), seul canal disponible quand le
+Le transport se fait par une archive (`mergit:pack`), seul canal disponible quand le
 serveur n'a ni SSH ni Internet. Une fois décompressée, cette copie du projet sert de
 source au dépôt relais.
 
@@ -140,8 +140,8 @@ versionné, puisque les chemins sont propres à chaque machine.
 
 | Variable | Rôle | Exemple |
 |---|---|---|
-| `HOST_REMOTE_DIR` | Emplacement du dépôt relais *bare* (**C**). Créé au premier `git:push`. | `C:/git/relais-monprojet` |
-| `HOST_TARGET_DIR` | Racine de la production (**D**), destination de `git:deps` et cible de `git:baseline`. | `D:/inetpub/monprojet` |
+| `HOST_REMOTE_DIR` | Emplacement du dépôt relais *bare* (**C**). Créé au premier `mergit:push`. | `C:/git/relais-monprojet` |
+| `HOST_TARGET_DIR` | Racine de la production (**D**), destination de `mergit:deps` et cible de `mergit:baseline`. | `D:/inetpub/monprojet` |
 
 Elles ne sont pas toutes nécessaires partout :
 
@@ -151,17 +151,17 @@ Elles ne sont pas toutes nécessaires partout :
 | **B** — dossier décompressé | **obligatoire** | **obligatoire** |
 | **D** — production | **obligatoire** | facultative |
 
-Sur **A**, seul `git:pack` s'exécute et il n'a besoin d'aucune des deux : le
+Sur **A**, seul `mergit:pack` s'exécute et il n'a besoin d'aucune des deux : le
 `.env.local` du poste de dév peut rester tel quel. Sur **B**, les deux sont
 indispensables — `HOST_REMOTE_DIR` pour pousser vers le relais, `HOST_TARGET_DIR`
-parce que `git:baseline` et `git:deps` visent la production. Sur **D**, seule
-`HOST_REMOTE_DIR` sert réellement ; `HOST_TARGET_DIR` n'y est lue que par `git:check`,
+parce que `mergit:baseline` et `mergit:deps` visent la production. Sur **D**, seule
+`HOST_REMOTE_DIR` sert réellement ; `HOST_TARGET_DIR` n'y est lue que par `mergit:check`,
 qui vérifie que le dossier existe.
 
 > **Le point qui casse tout si on le rate :** `HOST_REMOTE_DIR` doit désigner **le
 > même dépôt** vu de **B** et vu de **D**. Un chemin qui diverge entre les deux
-> `.env.local` est la panne la plus fréquente. `git:check`, `git:merge` et
-> `git:remote` la détectent et l'annoncent explicitement.
+> `.env.local` est la panne la plus fréquente. `mergit:check`, `mergit:merge` et
+> `mergit:remote` la détectent et l'annoncent explicitement.
 
 Un relais correspond à **un projet** : `HOST_REMOTE_DIR` pointe directement sur le
 dépôt bare, pas sur un dossier qui en contiendrait plusieurs. Pour déployer deux
@@ -171,8 +171,8 @@ projets, prévoyez deux chemins distincts.
 
 Le bundle doit être installé et activé dans **deux** applications : celle du poste de
 dév — qui devient la copie décompressée **B** après transfert — et celle de la
-production **D**. Comme `git:pack` embarque `vendor/`, le bundle arrive de lui-même
-dans **B** ; en **D**, il arrive par `git:deps`.
+production **D**. Comme `mergit:pack` embarque `vendor/`, le bundle arrive de lui-même
+dans **B** ; en **D**, il arrive par `mergit:deps`.
 
 | | À faire | Une fois pour toutes |
 |---|---|---|
@@ -182,22 +182,22 @@ dans **B** ; en **D**, il arrive par `git:deps`.
 
 Le `.env.local` de **B** n'est pas celui de **A** : s'il est ignoré par git, il ne
 part pas forcément dans l'archive. Vérifiez-le après chaque décompression — c'est
-`git:check` qui le dit le plus vite.
+`mergit:check` qui le dit le plus vite.
 
-Une production encore vierge n'a ni `vendor/` ni `bin/console` : `git:baseline` la
-peuple depuis le relais et `git:deps` y dépose les dépendances, tous deux lancés
+Une production encore vierge n'a ni `vendor/` ni `bin/console` : `mergit:baseline` la
+peuple depuis le relais et `mergit:deps` y dépose les dépendances, tous deux lancés
 depuis **B**. Ce n'est qu'ensuite que **D** peut exécuter ses propres commandes.
 
 ## Les commandes
 
-### `git:pack` — poste de dév
+### `mergit:pack` — poste de dév
 
 Archive l'intégralité du projet dans un zip prêt à être transporté sur le serveur.
 
 ```bash
-php bin/console git:pack
-php bin/console git:pack D:/transferts
-php bin/console git:pack D:/transferts/livraison-du-jour.zip
+php bin/console mergit:pack
+php bin/console mergit:pack D:/transferts
+php bin/console mergit:pack D:/transferts/livraison-du-jour.zip
 ```
 
 | Paramètre | Effet |
@@ -215,7 +215,7 @@ monprojet-20260804-153012.zip
 ```
 
 Tout est embarqué, sans exception : le code, `vendor/`, `node_modules/` et `.git`.
-Le `.git` compte : c'est lui qui permet au `git:push` lancé depuis le dossier
+Le `.git` compte : c'est lui qui permet au `mergit:push` lancé depuis le dossier
 décompressé de repartir de l'historique existant, au lieu d'en recréer un neuf à
 chaque transfert — ce qui obligerait ensuite chaque fusion à accepter des histoires
 non liées.
@@ -225,18 +225,18 @@ Deux exceptions, volontaires et annoncées en fin d'exécution : les liens symbo
 parcours) et les archives déjà produites par la commande, qui grossiraient sinon à
 chaque passage. `-v` en donne le détail.
 
-### `git:remote` — dans le dossier décompressé
+### `mergit:remote` — dans le dossier décompressé
 
 Branche la copie décompressée sur le relais.
 
 ```bash
-php bin/console git:remote
-php bin/console git:remote mon-relais
+php bin/console mergit:remote
+php bin/console mergit:remote mon-relais
 ```
 
 | Paramètre | Effet |
 |---|---|
-| `name` (optionnel) | Nom du remote, même résolution que pour `git:push`. |
+| `name` (optionnel) | Nom du remote, même résolution que pour `mergit:push`. |
 
 Le `.git` trouvé dans le dossier décompressé vient du poste de dév : son remote pointe
 sur GitHub, ou sur un chemin du poste de dév — jamais sur le relais du serveur. Il
@@ -248,32 +248,32 @@ après la décompression. La commande traite ces deux cas :
 
 Elle ne commite pas, ne pousse pas, et ne crée pas le relais. Elle dit au passage ce
 qu'elle trouve au bout de `HOST_REMOTE_DIR`, ce qui oriente la suite : un relais déjà
-peuplé se relit avec `git:preview`, un relais absent sera créé par `git:push`.
+peuplé se relit avec `mergit:preview`, un relais absent sera créé par `mergit:push`.
 
 > Un dépôt réinitialisé repart d'une **histoire neuve**. Si le relais a déjà reçu des
-> commits, `git:push` sera refusé — les deux historiques n'ont aucun ancêtre commun.
+> commits, `mergit:push` sera refusé — les deux historiques n'ont aucun ancêtre commun.
 > La commande le signale immédiatement plutôt que de laisser le push échouer. Dans ce
-> cas, repartez d'une archive `git:pack` contenant le `.git` du poste de dév.
+> cas, repartez d'une archive `mergit:pack` contenant le `.git` du poste de dév.
 
-### `git:preview` — dans le dossier décompressé, avant de pousser
+### `mergit:preview` — dans le dossier décompressé, avant de pousser
 
-Compare le dossier décompressé au relais et détaille ce que `git:push` enverrait.
+Compare le dossier décompressé au relais et détaille ce que `mergit:push` enverrait.
 
 ```bash
-php bin/console git:preview
+php bin/console mergit:preview
 ```
 
 | Paramètre | Effet |
 |---|---|
-| `name` (optionnel) | Nom du remote, même résolution que pour `git:push`. |
+| `name` (optionnel) | Nom du remote, même résolution que pour `mergit:push`. |
 
-C'est le pendant de `git:diff`, un cran plus tôt dans la chaîne : `git:diff` se lance
-en prod et montre ce que la fusion apporterait, `git:preview` se lance sur le serveur
+C'est le pendant de `mergit:diff`, un cran plus tôt dans la chaîne : `mergit:diff` se lance
+en prod et montre ce que la fusion apporterait, `mergit:preview` se lance sur le serveur
 et montre ce que l'envoi déposerait sur le relais — nouveaux fichiers, modifications,
 renommages, suppressions.
 
 La comparaison porte sur le **contenu réel du dossier**, et pas seulement sur ce qui y
-est commité : c'est bien ce que `git:push` enverrait, puisqu'il commence par un
+est commité : c'est bien ce que `mergit:push` enverrait, puisqu'il commence par un
 `git add -A`. Le `.gitignore` est respecté, `vendor/` et `node_modules/` restent donc
 en dehors. L'inventaire est construit dans un index git jetable : l'index du dépôt
 n'est pas modifié, aucun fichier n'est touché.
@@ -283,17 +283,17 @@ Deux avertissements valent le détour :
 - les fichiers présents sur le relais et absents du dossier partiraient comme des
   **suppressions** — le signe habituel d'une archive incomplète ;
 - si le relais a des commits absents du dossier, l'archive décompressée est
-  **périmée** et `git:push` sera refusé (non fast-forward). Mieux vaut repartir d'un
-  `git:pack` à jour que de forcer l'envoi.
+  **périmée** et `mergit:push` sera refusé (non fast-forward). Mieux vaut repartir d'un
+  `mergit:pack` à jour que de forcer l'envoi.
 
-### `git:push` — poste de dév
+### `mergit:push` — poste de dév
 
 Commite l'état courant du projet et le pousse vers le relais. Crée le dépôt du
 projet et le relais s'ils n'existent pas encore.
 
 ```bash
-php bin/console git:push
-php bin/console git:push mon-relais -m "Correctif facturation"
+php bin/console mergit:push
+php bin/console mergit:push mon-relais -m "Correctif facturation"
 ```
 
 | Paramètre | Effet |
@@ -304,19 +304,19 @@ php bin/console git:push mon-relais -m "Correctif facturation"
 Le `.gitignore` du projet est respecté : `vendor/` et `node_modules/` restent en
 dehors de Git.
 
-### `git:merge` — production
+### `mergit:merge` — production
 
 Récupère le relais et fusionne dans la production. Recrée le `.git` et le remote
 s'ils ont disparu.
 
 ```bash
-php bin/console git:merge
-php bin/console git:merge --delete
+php bin/console mergit:merge
+php bin/console mergit:merge --delete
 ```
 
 | Paramètre | Effet |
 |---|---|
-| `name` (optionnel) | Nom du remote, même résolution que pour `git:push`. |
+| `name` (optionnel) | Nom du remote, même résolution que pour `mergit:push`. |
 | `--delete` | Laisse les suppressions faites en dév se propager. |
 
 **Par défaut, aucune suppression n'est propagée.** Un fichier effacé côté dév est
@@ -329,43 +329,43 @@ automatiquement enregistrées avant la fusion, sous le message `Delta prod` — 
 quoi Git refuserait de fusionner.
 
 En cas de conflit, la commande liste les fichiers concernés et s'arrête. Éditez-les,
-puis lancez `git:audit`.
+puis lancez `mergit:audit`.
 
-### `git:audit` — production, après un conflit
+### `mergit:audit` — production, après un conflit
 
 Compte les marqueurs `<<<<<<<` restants, fichier par fichier. Tant qu'il en reste,
 elle affiche la liste. Quand tout est résolu, elle crée le commit de fusion final.
 
 ```bash
-php bin/console git:audit
+php bin/console mergit:audit
 ```
 
-### `git:deps` — copie des dépendances
+### `mergit:deps` — copie des dépendances
 
 Copie en **miroir** les dossiers de dépendances vers la production : ce qui a
 disparu de la source disparaît de la destination.
 
 ```bash
-php bin/console git:deps
-php bin/console git:deps assets-compiles
+php bin/console mergit:deps
+php bin/console mergit:deps assets-compiles
 ```
 
 | Paramètre | Effet |
 |---|---|
 | `dirs` (optionnel, multiple) | Dossiers à copier. Par défaut : `vendor` et `node_modules`. |
 
-### `git:baseline` — une seule fois, depuis le dossier décompressé
+### `mergit:baseline` — une seule fois, depuis le dossier décompressé
 
 Prépare une production qui n'a pas encore de dépôt Git : initialisation, remote vers
 le relais, première récupération.
 
 ```bash
-php bin/console git:baseline
+php bin/console mergit:baseline
 ```
 
 | Paramètre | Effet |
 |---|---|
-| `name` (optionnel) | Nom du remote, même résolution que pour `git:push`. |
+| `name` (optionnel) | Nom du remote, même résolution que pour `mergit:push`. |
 
 C'est la **seule commande du flux prod à ne pas travailler dans le dossier d'où on la
 lance** : elle agit sur `HOST_TARGET_DIR`. La raison est mécanique — si la production
@@ -383,79 +383,79 @@ La suite dépend de ce qu'elle trouve :
 - **production déjà en service** (des fichiers, mais pas de dépôt) — son état actuel
   est photographié dans un commit `Baseline prod` et devient le point de départ. Rien
   n'est écrasé, et la commande s'arrête là : confronter cet état au relais est le
-  travail de `git:merge`.
+  travail de `mergit:merge`.
 
 Si la production possède déjà un `.git`, la commande refuse de s'exécuter — la
-baseline a déjà été posée, c'est `git:merge` qu'il faut lancer, depuis la production.
+baseline a déjà été posée, c'est `mergit:merge` qu'il faut lancer, depuis la production.
 
 ## Contrôler, relire, revenir en arrière
 
-### `git:check` — avant toute opération
+### `mergit:check` — avant toute opération
 
 Passe l'environnement en revue sans rien appliquer : `git` dans le `PATH`, variables
 définies, relais valide, remote aligné sur `HOST_REMOTE_DIR`, fusion restée en
 suspens, écart de commits avec le relais.
 
 ```bash
-php bin/console git:check
+php bin/console mergit:check
 ```
 
 C'est la commande qui attrape la panne la plus fréquente — un `HOST_REMOTE_DIR` qui
 diverge entre les deux `.env.local` — avant qu'on ne touche à la production. Elle
 sort en échec s'il reste un point bloquant, donc elle s'utilise aussi dans un script.
 
-### `git:diff` — relire avant de fusionner
+### `mergit:diff` — relire avant de fusionner
 
 Affiche les commits en attente sur le relais et les fichiers qui seraient ajoutés,
 modifiés, renommés ou supprimés. Rien n'est appliqué : la récupération se fait vers
 `FETCH_HEAD`, sans toucher à la configuration du dépôt.
 
 ```bash
-php bin/console git:diff
+php bin/console mergit:diff
 ```
 
 | Paramètre | Effet |
 |---|---|
-| `name` (optionnel) | Nom du remote, même résolution que pour `git:push`. |
+| `name` (optionnel) | Nom du remote, même résolution que pour `mergit:push`. |
 
-Les suppressions sont listées à part, avec le rappel que `git:merge` les bloque par
+Les suppressions sont listées à part, avec le rappel que `mergit:merge` les bloque par
 défaut.
 
-### `git:abort` — sortir d'une fusion en conflit
+### `mergit:abort` — sortir d'une fusion en conflit
 
 Abandonne la fusion en cours et remet les fichiers dans l'état qu'ils avaient juste
 avant, marqueurs de conflit compris.
 
 ```bash
-php bin/console git:abort
+php bin/console mergit:abort
 ```
 
-Le commit `Delta prod` créé par `git:merge` est conservé : il protège les
+Le commit `Delta prod` créé par `mergit:merge` est conservé : il protège les
 modifications faites directement sur le serveur.
 
-### `git:rollback` — défaire une fusion terminée
+### `mergit:rollback` — défaire une fusion terminée
 
 Repère le dernier commit de fusion, montre ce qui va être retiré, demande
 confirmation, pose un tag `avant-rollback-<horodatage>` puis ramène la production à
 son état antérieur.
 
 ```bash
-php bin/console git:rollback
+php bin/console mergit:rollback
 ```
 
 L'opération reste réversible grâce au tag. En revanche, seul ce qui est suivi par Git
-revient en arrière : les dépendances copiées par `git:deps` restent dans la version
-déployée. Pour une fusion **non terminée**, c'est `git:abort` qu'il faut.
+revient en arrière : les dépendances copiées par `mergit:deps` restent dans la version
+déployée. Pour une fusion **non terminée**, c'est `mergit:abort` qu'il faut.
 
-### `git:log` — quelle version est en production
+### `mergit:log` — quelle version est en production
 
 Liste les commits de fusion, c'est-à-dire les déploiements, du plus récent au plus
 ancien. Le dernier commit du dépôt est rappelé à part, car il peut être postérieur
 (un `Delta prod`).
 
 ```bash
-php bin/console git:log
-php bin/console git:log 30
+php bin/console mergit:log
+php bin/console mergit:log 30
 ```
 
 | Paramètre | Effet |
@@ -466,41 +466,41 @@ php bin/console git:log 30
 
 | | Emplacement | Se lance depuis là |
 |---|---|---|
-| **A** | poste de dév | `git:pack` |
-| **B** | dossier décompressé sur le serveur | `git:remote`, `git:preview`, `git:push`, `git:baseline`, `git:deps` |
+| **A** | poste de dév | `mergit:pack` |
+| **B** | dossier décompressé sur le serveur | `mergit:remote`, `mergit:preview`, `mergit:push`, `mergit:baseline`, `mergit:deps` |
 | **C** | dépôt relais *bare* (`HOST_REMOTE_DIR`) | rien — c'est une destination |
-| **D** | racine de la prod (`HOST_TARGET_DIR`) | `git:check`, `git:diff`, `git:merge`, `git:audit`, `git:abort`, `git:rollback`, `git:log` |
+| **D** | racine de la prod (`HOST_TARGET_DIR`) | `mergit:check`, `mergit:diff`, `mergit:merge`, `mergit:audit`, `mergit:abort`, `mergit:rollback`, `mergit:log` |
 
 Chaque commande travaille dans le dossier d'où on la lance, à deux exceptions près
-qui se lancent depuis **B** mais écrivent dans **D** : `git:deps`, qui copie les
-dépendances, et `git:baseline`, parce qu'une prod encore vierge n'a pas de
+qui se lancent depuis **B** mais écrivent dans **D** : `mergit:deps`, qui copie les
+dépendances, et `mergit:baseline`, parce qu'une prod encore vierge n'a pas de
 `bin/console` à exécuter.
 
 ## Premier déploiement
 
 ```bash
 # A — poste de dév
-php bin/console git:pack       # archive de transfert
+php bin/console mergit:pack       # archive de transfert
 
 # B — serveur, dans le dossier décompressé
-php bin/console git:remote     # y a-t-il un relais au bout de HOST_REMOTE_DIR ?
-php bin/console git:preview    # relecture de ce qui partirait
-php bin/console git:push       # crée le relais au besoin, et envoie
-php bin/console git:baseline   # prépare la prod (agit sur D)
-php bin/console git:deps       # copie vendor/ et node_modules/ vers D
+php bin/console mergit:remote     # y a-t-il un relais au bout de HOST_REMOTE_DIR ?
+php bin/console mergit:preview    # relecture de ce qui partirait
+php bin/console mergit:push       # crée le relais au besoin, et envoie
+php bin/console mergit:baseline   # prépare la prod (agit sur D)
+php bin/console mergit:deps       # copie vendor/ et node_modules/ vers D
 
 # D — production
 cd D:/inetpub/monprojet
-php bin/console git:check      # contrôle de l'environnement
-php bin/console git:diff       # relecture de ce qui va changer
-php bin/console git:merge
-php bin/console git:audit      # seulement s'il y a eu des conflits
+php bin/console mergit:check      # contrôle de l'environnement
+php bin/console mergit:diff       # relecture de ce qui va changer
+php bin/console mergit:merge
+php bin/console mergit:audit      # seulement s'il y a eu des conflits
 ```
 
-`git:baseline` ne sert qu'une fois : les déploiements suivants reprennent la même
+`mergit:baseline` ne sert qu'une fois : les déploiements suivants reprennent la même
 séquence sans elle.
 
-En cas de problème : `git:abort` pendant une fusion en conflit, `git:rollback` une
+En cas de problème : `mergit:abort` pendant une fusion en conflit, `mergit:rollback` une
 fois la fusion terminée.
 
 ## À plusieurs sur le même relais
@@ -520,7 +520,7 @@ Le refus est atomique : le relais reste exactement dans l'état où il était, s
 garder de la tentative. La production peut donc continuer à déployer ce qui s'y
 trouve déjà — le blocage d'un poste n'immobilise pas le déploiement.
 
-`git:preview`, lancé dans le dossier décompressé, annonce ce refus **avant** qu'il ne
+`mergit:preview`, lancé dans le dossier décompressé, annonce ce refus **avant** qu'il ne
 se produise : il compte les commits présents sur le relais et absents de la copie, et
 recommande de repartir d'une archive à jour plutôt que de forcer.
 
@@ -528,10 +528,10 @@ recommande de repartir d'une archive à jour plutôt que de forcer.
 
 Vous récupérez le travail de votre collègue par votre dépôt habituel (GitHub, GitLab,
 un partage réseau…), vous résolvez là où vous avez vos outils, puis vous refaites un
-`git:pack`. Le push passe alors, et le relais contient les deux contributions.
+`mergit:pack`. Le push passe alors, et le relais contient les deux contributions.
 
 > **Ne fusionnez pas le relais dans le dossier décompressé.** Mécaniquement, ça
-> marche. Mais `git:merge` y appliquerait sa protection contre les suppressions —
+> marche. Mais `mergit:merge` y appliquerait sa protection contre les suppressions —
 > conçue pour la production, où un fichier manquant coûte plus cher qu'un fichier
 > orphelin. Elle restaurerait silencieusement les fichiers que votre collègue avait
 > volontairement supprimés, avant de les repousser sur le relais.
@@ -584,7 +584,7 @@ contre les suppressions. Comptez environ deux minutes.
 ## Prérequis
 
 - PHP 8.1 ou supérieur
-- l'extension PHP `zip` (pour `git:pack`)
+- l'extension PHP `zip` (pour `mergit:pack`)
 - Symfony 6.4 ou 7.x
 - `git` accessible dans le `PATH`, côté dév **et** côté production
 

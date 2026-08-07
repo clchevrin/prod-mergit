@@ -29,9 +29,9 @@ use Symfony\Component\HttpKernel\Bundle\AbstractBundle;
  * figure, puis demande à chacune de déclarer ses services. Cette classe est donc
  * le seul lien entre le paquet installé et le conteneur de l'application.
  *
- * Une fois le bundle activé, « php bin/console » expose git:pack, git:push, git:baseline,
- * git:deps, git:merge et git:audit pour le flux de déploiement, ainsi que
- * git:check, git:diff, git:abort, git:rollback et git:log pour le contrôle, la
+ * Une fois le bundle activé, « php bin/console » expose mergit:pack, mergit:push, mergit:baseline,
+ * mergit:deps, mergit:merge et mergit:audit pour le flux de déploiement, ainsi que
+ * mergit:check, mergit:diff, mergit:abort, mergit:rollback et mergit:log pour le contrôle, la
  * relecture et le retour arrière.
  *
  * Activation dans l'application hôte (Symfony Flex l'ajoute automatiquement à

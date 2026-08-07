@@ -46,7 +46,7 @@ use Symfony\Component\Console\Output\OutputInterface;
  * Ce qu'elle fait, dans l'ordre
  * -----------------------------
  *   1. contrôle que git est là, que HOST_TARGET_DIR existe, et que HOST_REMOTE_DIR
- *      désigne un relais valide (sinon, c'est que « git:push » n'a pas encore eu lieu) ;
+ *      désigne un relais valide (sinon, c'est que « mergit:push » n'a pas encore eu lieu) ;
  *   2. initialise le dépôt de la prod sur la branche « main » ;
  *   3. déclare le remote vers le relais et récupère son contenu ;
  *   4. puis, selon l'état de la prod, l'un ou l'autre des deux traitements ci-dessous.
@@ -62,14 +62,14 @@ use Symfony\Component\Console\Output\OutputInterface;
  * Prod **déjà en service** (des fichiers, mais pas de dépôt) : son état actuel est
  * photographié dans un commit « Baseline prod » et devient le point de départ. Rien
  * n'est écrasé, et la commande s'arrête là : confronter cet état au relais est le
- * travail de « git:merge », qui sait gérer les histoires non liées, les conflits et
+ * travail de « mergit:merge », qui sait gérer les histoires non liées, les conflits et
  * la protection contre les suppressions.
  *
  * Garde-fou
  * ---------
  * Si la prod possède déjà un dossier `.git`, la commande refuse de s'exécuter :
  * rejouer une baseline réécrirait son point de départ. Dans ce cas, c'est
- * « git:merge » qu'il faut lancer, depuis la prod.
+ * « mergit:merge » qu'il faut lancer, depuis la prod.
  */
 #[AsCommand(
     name: 'mergit:baseline',
@@ -142,7 +142,7 @@ final class GitBaselineCommand extends AbstractGitCommand
             $this->finishProcess('');
             $io->error(
                 "Aucun dépôt valide au chemin du relais :\n  {$relayDir}\n\n"
-                . "Le relais est créé par le premier « git:push » lancé côté dév. Lancez-le d'abord,\n"
+                . "Le relais est créé par le premier « mergit:push » lancé côté dév. Lancez-le d'abord,\n"
                 . "puis vérifiez que HOST_REMOTE_DIR a la même valeur ici et là-bas.",
             );
 
@@ -161,7 +161,7 @@ final class GitBaselineCommand extends AbstractGitCommand
                 "La prod possède déjà un dépôt git : la baseline a donc déjà été posée.\n"
                 . "  {$targetDir}\n\n"
                 . "Rejouer une baseline réécrirait son point de départ. Pour appliquer un déploiement,\n"
-                . "placez-vous dans ce dossier et lancez « php bin/console git:merge ».",
+                . "placez-vous dans ce dossier et lancez « php bin/console mergit:merge ».",
             );
 
             return Command::FAILURE;
@@ -174,7 +174,7 @@ final class GitBaselineCommand extends AbstractGitCommand
         }
         $this->advanceProcess();
         // Branche « main » dès maintenant, même sans commit (branche « non née »),
-        // pour rester cohérent avec le relais créé par git:push.
+        // pour rester cohérent avec le relais créé par mergit:push.
         $this->git(['symbolic-ref', 'HEAD', 'refs/heads/main'], $targetDir);
         $this->finishProcess('initialisé sur « main »');
 
@@ -241,7 +241,7 @@ final class GitBaselineCommand extends AbstractGitCommand
         $io->newLine();
 
         $this->doSomethingTitle('Étape suivante, depuis ce dossier-ci:');
-        $io->writeln('  php bin/console git:deps    # copie de vendor/ et node_modules/ vers la prod');
+        $io->writeln('  php bin/console mergit:deps    # copie de vendor/ et node_modules/ vers la prod');
         $io->writeln('  <comment>(sans vendor/, la prod n’a pas de quoi exécuter son propre bin/console)</comment>');
         $io->newLine();
         $io->writeln("Ensuite, tout se pilote depuis <comment>{$targetDir}</comment>.");
@@ -254,7 +254,7 @@ final class GitBaselineCommand extends AbstractGitCommand
      * Prod déjà en service : son état actuel devient le point de départ.
      *
      * Rien n'est écrasé — le commit « Baseline prod » photographie l'existant, et
-     * c'est « git:merge » qui confrontera ensuite cet état au relais.
+     * c'est « mergit:merge » qui confrontera ensuite cet état au relais.
      *
      * @param string $targetDir Racine de la prod.
      *
@@ -296,14 +296,14 @@ final class GitBaselineCommand extends AbstractGitCommand
         $io->newLine();
 
         $this->doSomethingTitle('Étape suivante, depuis ce dossier-ci:');
-        $io->writeln('  php bin/console git:deps    # copie de vendor/ et node_modules/ vers la prod');
+        $io->writeln('  php bin/console mergit:deps    # copie de vendor/ et node_modules/ vers la prod');
 
         $io->newLine();
         $this->doSomethingTitle('Puis, depuis la prod:');
         $io->writeln([
             "  cd \"{$targetDir}\"",
-            '  php bin/console git:diff    # relecture de ce qui va changer',
-            '  php bin/console git:merge   # application',
+            '  php bin/console mergit:diff    # relecture de ce qui va changer',
+            '  php bin/console mergit:merge   # application',
         ]);
         $io->newLine();
 

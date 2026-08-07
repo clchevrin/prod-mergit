@@ -45,7 +45,7 @@ use Symfony\Component\Console\Output\OutputInterface;
  *      les suppressions de dev se propager.
  *        - aucun conflit → la fusion est finalisée ;
  *        - conflit       → la liste des fichiers est affichée ; on les édite à la main
- *          puis on finalise avec « git:audit ».
+ *          puis on finalise avec « mergit:audit ».
  *
  * Note : un fichier créé UNIQUEMENT en prod (jamais présent dans dev) n'est de toute
  * façon jamais supprimé par un merge — le no-delete protège en plus le cas où dev
@@ -224,7 +224,7 @@ final class GitMergeCommand extends AbstractGitCommand
             $io->warning('Conflits à résoudre dans :');
             $io->listing($conflicts);
             $io->writeln('Résous-les à la main (notepad / VSCode), puis lance :');
-            $io->writeln('  <comment>php bin/console git:audit</comment>');
+            $io->writeln('  <comment>php bin/console mergit:audit</comment>');
 
             return Command::SUCCESS;
         }

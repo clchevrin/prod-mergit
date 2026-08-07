@@ -47,7 +47,7 @@ final class DeploymentFlowTest extends GitWorkspaceTestCase
         $this->initRepository($this->prod);
 
         // La prod part d'une base committée, comme le prévoit la procédure de
-        // premier déploiement affichée par git:push.
+        // premier déploiement affichée par mergit:push.
         $this->writeFile($this->prod, 'config-prod.txt', 'réglages propres à la prod');
         $this->commitAll($this->prod, 'Baseline prod');
 

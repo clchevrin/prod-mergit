@@ -27,9 +27,9 @@ use Symfony\Component\Console\Output\OutputInterface;
  *
  * Pourquoi cette commande
  * -----------------------
- * Quand « git:merge » s'arrête sur des conflits, la prod reste dans un état
+ * Quand « mergit:merge » s'arrête sur des conflits, la prod reste dans un état
  * intermédiaire : les fichiers portent des marqueurs « <<<<<<< » et le dépôt attend
- * une décision. « git:audit » ne sait que terminer la fusion. Si les conflits sont
+ * une décision. « mergit:audit » ne sait que terminer la fusion. Si les conflits sont
  * trop nombreux, ou si l'on préfère traiter le problème côté dév puis repousser un
  * relais propre, il faut pouvoir faire machine arrière : c'est le rôle de cette
  * commande.
@@ -41,12 +41,12 @@ use Symfony\Component\Console\Output\OutputInterface;
  *
  * Ce qu'elle ne fait PAS
  * ----------------------
- *   - elle ne supprime pas le commit « Delta prod » créé par « git:merge » avant la
+ *   - elle ne supprime pas le commit « Delta prod » créé par « mergit:merge » avant la
  *     fusion : ce commit protège les modifications faites directement sur le serveur,
  *     et il doit être conservé ;
- *   - elle ne touche pas aux dépendances copiées par « git:deps » (vendor/,
+ *   - elle ne touche pas aux dépendances copiées par « mergit:deps » (vendor/,
  *     node_modules/), qui sont hors git ;
- *   - pour défaire une fusion déjà terminée, ce n'est pas elle mais « git:rollback ».
+ *   - pour défaire une fusion déjà terminée, ce n'est pas elle mais « mergit:rollback ».
  */
 #[AsCommand(
     name: 'mergit:abort',
@@ -114,7 +114,7 @@ final class GitAbortCommand extends AbstractGitCommand
 
         $io->success('Fusion abandonnée, la prod est revenue à son état d’avant.');
         $io->writeln('Le commit « Delta prod » (modifications faites sur le serveur) est conservé, c’est voulu.');
-        $io->writeln('Pour relancer la fusion : <comment>php bin/console git:merge</comment>');
+        $io->writeln('Pour relancer la fusion : <comment>php bin/console mergit:merge</comment>');
         $io->newLine();
 
         return Command::SUCCESS;
