@@ -17,114 +17,194 @@ declare(strict_types=1);
 
 namespace Clchevrin\ProdMergit\Command;
 
+use Clchevrin\ProdMergit\Exception\DeploymentException;
+use Clchevrin\ProdMergit\Exception\GitUnavailableException;
+use Clchevrin\ProdMergit\Model\ConflictSide;
+use Clchevrin\ProdMergit\Model\Resolution;
+use Clchevrin\ProdMergit\Service\ConflictInspector;
+use Clchevrin\ProdMergit\Service\DependencyStore;
+use Clchevrin\ProdMergit\Service\GitRunner;
+use Clchevrin\ProdMergit\Service\MergitContext;
+use Clchevrin\ProdMergit\Service\MergitSettings;
+use Clchevrin\ProdMergit\Service\ProdConsole;
+use Clchevrin\ProdMergit\Service\ProdMerger;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Formatter\OutputFormatter;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
+use Symfony\Component\Console\Style\SymfonyStyle;
 
 /**
- * Déploiement « air-gapped » — audit et finalisation du merge côté PROD.
+ * Boucle une fusion restée en conflit dans la prod.
  *
- * À lancer après « mergit:merge » lorsqu'il y avait des conflits. Elle :
- *   1. liste les fichiers encore en conflit, chacun sous la forme
- *      « chemin/relatif/au/projet : N conflits » (N = nombre de marqueurs « <<<<<<< »
- *      restants dans le fichier) ;
- *   2. s'il ne reste plus aucun marqueur, indexe tout et crée le commit de fusion
- *      final (git add -A + git commit --no-edit), bouclant le déploiement.
- *
- * Tant qu'il reste des marqueurs, on relance l'audit après chaque résolution.
+ * Audite toujours la prod, d'où qu'on la lance : depuis B, celle de MERGIT_TARGET_DIR ; depuis la prod
+ * elle-même (sans MERGIT_TARGET_DIR), le dossier courant. Les dépendances de la livraison ont été
+ * archivées dans la prod par mergit:merge au moment du conflit : l'audit les y trouve dans les deux cas.
  */
 #[AsCommand(
     name: 'mergit:audit',
-    description: "Liste les conflits restants par fichier ; si tout est résolu, finalise le commit de fusion.",
+    description: 'Liste les conflits de la fusion en cours, fait arbitrer suppressions et binaires, puis boucle la fusion.',
 )]
 final class GitAuditCommand extends AbstractGitCommand
 {
+    /** Réponse par défaut, et celle du mode non interactif. */
+    private const LATER = 'plus tard';
+
     /**
-     * Audite l'état du merge en cours et le finalise si plus aucun conflit ne subsiste.
+     * @param GitRunner $runner Exécution de git.
+     * @param MergitContext $context Emplacements du déploiement.
+     * @param ConflictInspector $inspector État des conflits.
+     * @param ProdMerger $merger Arbitrages et commit de déploiement.
+     * @param DependencyStore $dependencies Dossiers de dépendances de la prod.
+     * @param ProdConsole $console bin/console de la prod (assets, cache, post_deploy).
+     * @param MergitSettings $settings Réglages du projet (commandes post_deploy).
+     */
+    public function __construct(
+        private readonly GitRunner $runner,
+        private readonly MergitContext $context,
+        private readonly ConflictInspector $inspector,
+        private readonly ProdMerger $merger,
+        private readonly DependencyStore $dependencies,
+        private readonly ProdConsole $console,
+        private readonly MergitSettings $settings = new MergitSettings(),
+    ) {
+        parent::__construct($context->projectDir());
+    }
+
+    /**
+     * Liste ce qui reste, fait arbitrer ce qui n'a pas de marqueur, puis boucle la fusion si plus rien n'attend.
      *
-     * @param InputInterface  $input  Entrée console.
-     * @param OutputInterface $output Sortie console.
-     *
-     * @return int {@see Command::SUCCESS} ou {@see Command::FAILURE}.
+     * @return int {@see Command::SUCCESS}, que la fusion soit bouclée ou attende encore ; {@see Command::FAILURE} sur erreur.
      */
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         $io = $this->initIo($input, $output);
-        $io->title('Audit des conflits');
+        $this->runner->useOutput($output);
+        $io->title('Audit de la fusion en cours');
 
-        if (!is_dir($this->projectDir . '/.git')) {
-            $io->error("La prod n'est pas un dépôt git. Donc rien n'est à auditer.");
-
-            return Command::FAILURE;
-        }
-
-        // --- Un merge est-il réellement en cours ? (présence de MERGE_HEAD) -------
-        $this->doSomethingTitle('Merge en cours ?:');
-        $this->startProcess();
-        if (!$this->git(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'])->isSuccessful()) {
-            $this->finishProcess('aucun');
-            $io->success('Aucun merge en cours — rien à finaliser.');
-
-            return Command::SUCCESS;
-        }
-        $this->finishProcess('oui');
-
-        // --- Comptage des marqueurs « <<<<<<< » restants, fichier par fichier. ----
-        $this->doSomethingTitle('Conflits restants:');
-        $unmerged     = $this->lines($this->git(['diff', '--name-only', '--diff-filter=U'])->getOutput());
-        $totalMarkers = 0;
-        $map          = [];
-        foreach ($unmerged as $file) {
-            $count = $this->countConflictMarkers($this->projectDir . '/' . $file);
-            if ($count > 0) {
-                $totalMarkers += $count;
-                $map[$file]    = $count . ' conflit' . ($count > 1 ? 's' : '');
-            }
-        }
-
-        // Il reste des marqueurs → on affiche la liste et on s'arrête.
-        if ($totalMarkers > 0) {
-            $this->ioMap($map);
-            $io->warning("Il reste {$totalMarkers} marqueur(s) de conflit. Édite les fichiers ci-dessus, puis relance « mergit:audit ».");
-
-            return Command::SUCCESS;
-        }
-        $this->ok('aucun marqueur restant');
-
-        // --- Plus aucun marqueur → finalisation de la fusion. --------------------
-        $this->doSomethingTitle('Finalisation:');
-        $this->startProcess();
-        $this->advanceProcess();
-        $this->git(['add', '-A']);
-        if (!$this->git(['commit', '--no-edit'])->isSuccessful()) {
-            $this->finishProcess('');
-            $io->error("Échec du commit de fusion final.");
+        try {
+            $this->ok('git ' . $this->runner->ensureSupported());
+        } catch (GitUnavailableException $e) {
+            $io->error($e->getMessage());
 
             return Command::FAILURE;
         }
-        $this->finishProcess('merge finalisé');
 
-        $io->success('Merge finalisé — déploiement bouclé.');
+        $target = $this->context->targetDir();
+        $this->ioMap(['prod' => $target]);
+        $io->newLine();
 
-        return Command::SUCCESS;
+        if ($this->context->targetIsProject() && !$this->merger->isProd($target)) {
+            $io->error(self::NOT_A_PROD);
+
+            return Command::FAILURE;
+        }
+        if (!file_exists("{$target}/.git")) {
+            $io->error("La prod n'est pas un dépôt git : il n'y a aucune fusion à auditer.\n  {$target}");
+
+            return Command::FAILURE;
+        }
+        if (!$this->merger->mergeInProgress($target)) {
+            $io->success('Aucune fusion en cours — rien à finaliser.');
+
+            return Command::SUCCESS;
+        }
+
+        try {
+            return $this->audit($input, $io, $target);
+        } catch (DeploymentException $e) {
+            $io->error($e->getMessage());
+
+            return Command::FAILURE;
+        }
+    }
+
+    /** @throws DeploymentException */
+    private function audit(InputInterface $input, SymfonyStyle $io, string $target): int
+    {
+        $report = $this->inspector->inspect($target);
+
+        // --- Conflits sans marqueur : une question par fichier ------------------
+        foreach ($report->deletions as $conflict) {
+            $path = OutputFormatter::escape($conflict->path);
+            [$question, $keepProd, $takeDev] = ConflictSide::Dev === $conflict->deletedIn
+                ? ["« {$path} » a été supprimé en dév, mais modifié en prod :", 'garder la version prod', 'le supprimer, comme en dév']
+                : ["« {$path} » a été supprimé en prod, mais modifié en dév :", 'le laisser supprimé, comme en prod', 'reprendre la version dév'];
+
+            $this->settle($io, $target, $conflict->path, $question, $keepProd, $takeDev, $conflict->deletedIn);
+        }
+        foreach ($report->binaries as $path) {
+            $question = '« ' . OutputFormatter::escape($path) . ' » (binaire) a été modifié des deux côtés :';
+            $this->settle($io, $target, $path, $question, 'garder la version prod', 'prendre la version dév');
+        }
+        if ([] !== $report->deletions || [] !== $report->binaries) {
+            $report = $this->inspector->inspect($target);
+        }
+
+        // --- Ce qui attend encore --------------------------------------------------
+        if (!$report->isSettled()) {
+            $io->warning("{$report->pendingCount()} fichier(s) attendent encore un arbitrage.");
+            $io->listing($this->truncate($this->conflictLines($report, clickable: true)));
+            $io->writeln([
+                'Arbitrez les marqueurs dans les fichiers ci-dessus, puis relancez <comment>php bin/console mergit:audit</comment> :',
+                'les questions reviendront pour les fichiers laissés « plus tard ».',
+                'Pour tout abandonner : <comment>php bin/console mergit:merge --abort</comment>',
+            ]);
+            $io->newLine();
+
+            return Command::SUCCESS;
+        }
+
+        // --- Plus rien n'attend : commit de déploiement ---------------------------
+        if ([] !== $report->resolved) {
+            $this->doSomethingTitle('Fichiers arbitrés à la main:');
+            $io->listing($this->truncate(array_map(OutputFormatter::escape(...), $report->resolved)));
+        }
+
+        $this->step(
+            'Commit de déploiement:',
+            fn (): string => $this->merger->finalize($target, $report->resolved),
+            fn (string $sha): string => OutputFormatter::escape(trim($this->runner->run(['log', '-1', '--format=%h %s', $sha], $target)->getOutput())),
+        );
+        $io->success('Fusion bouclée.');
+
+        // Les archives préparées par mergit:merge suffisent ; lancé depuis B, l'audit peut aussi y prendre ce qui manquerait.
+        $source = $this->context->targetIsProject() ? null : $this->context->projectDir();
+        $this->offerDependencies($input, $this->dependencies, $target, $source, 'HEAD^1');
+
+        return $this->offerAssetsAndCache($input, $this->console, $target, 'HEAD^1', $this->settings->postDeploy) ? Command::SUCCESS : Command::FAILURE;
     }
 
     /**
-     * Compte les marqueurs de début de conflit (« <<<<<<< ») présents dans un fichier.
+     * Pose la question d'un conflit sans marqueur et applique la réponse.
      *
-     * @param string $path Chemin absolu du fichier.
+     * @param string $keepProd Libellé du choix « garder ce qu'a la prod ».
+     * @param string $takeDev Libellé du choix « prendre ce qu'apporte la livraison ».
+     * @param ConflictSide|null $deletedIn Côté qui a supprimé le fichier ; null pour un binaire.
      *
-     * @return int Nombre de blocs de conflit restants (0 si le fichier est absent).
+     * @throws DeploymentException
      */
-    private function countConflictMarkers(string $path): int
-    {
-        if (!is_file($path)) {
-            return 0;
+    private function settle(
+        SymfonyStyle $io,
+        string $target,
+        string $path,
+        string $question,
+        string $keepProd,
+        string $takeDev,
+        ?ConflictSide $deletedIn = null,
+    ): void {
+        $choices = [$keepProd, $takeDev, self::LATER];
+        $answer  = $io->choice($question, $choices, self::LATER);
+        $choice  = match (array_search($answer, $choices, true)) {
+            0       => Resolution::KeepProd,
+            1       => Resolution::TakeDev,
+            default => Resolution::Later,
+        };
+
+        $this->merger->settle($target, $path, $choice, $deletedIn);
+        if (Resolution::Later !== $choice) {
+            $this->ok(OutputFormatter::escape($path) . ' : ' . (Resolution::KeepProd === $choice ? $keepProd : $takeDev));
         }
-
-        $content = (string) file_get_contents($path);
-
-        return (int) preg_match_all('/^<<<<<<< /m', $content);
     }
 }

@@ -1,87 +1,58 @@
 # prod-mergit
 
-Déployer sur un serveur de production coupé du réseau, sans copier-coller à l'aveugle.
+Déployer une application Symfony sur un serveur coupé du réseau, sans copier-coller à l'aveugle.
 
-Certaines productions n'ont ni SSH, ni accès Internet, ni chaîne d'intégration : le
-seul canal est une archive déposée à la main sur le serveur. `prod-mergit` utilise
-Git comme moteur de mise à jour dans ce contexte. Le code transite par un **dépôt
-relais local** posé sur le serveur, et la fusion dans la production reste relisible
-fichier par fichier, avec une protection par défaut contre les suppressions.
+Certaines productions n'ont ni SSH, ni accès Internet, ni chaîne d'intégration : le seul canal
+est une archive déposée à la main sur le serveur. `prod-mergit` se sert de git comme moteur de
+mise à jour dans ce contexte. Le code transite par un **dépôt relais** posé sur le serveur. La
+fusion dans la production se **simule** d'abord, puis s'applique **après confirmation**, avec un
+suivi des conflits et un **retour arrière**. Les dépendances (`vendor/`, …) sont archivées à
+chaque version.
 
-Le paquet fournit treize commandes console pour Symfony : huit pour le flux de
-déploiement lui-même, cinq pour le contrôler, le relire et revenir en arrière.
+Sept commandes console : `mergit:init` pour configurer (poste de dév ou serveur) ; `mergit:pack`
+sur le poste de dév ; `mergit:check`, `mergit:merge`,
+`mergit:audit`, `mergit:rollback` et `mergit:log` sur le serveur.
 
 ## Comment ça marche
 
-Quatre emplacements interviennent. Chaque commande se lance depuis l'un d'eux, et la
-plupart travaillent sur ce même dossier — les deux exceptions sont signalées.
+Quatre emplacements interviennent :
 
 ```
-      A                    B                          C               D
- POSTE DE DÉV      DOSSIER DÉCOMPRESSÉ           RELAIS (bare)    PRODUCTION
- ────────────      ───────────────────           ─────────────    ──────────
- votre projet      copie posée à la main         HOST_REMOTE_DIR  HOST_TARGET_DIR
-      │                    │                          │               │
-      ╞═══ mergit:pack ══════▶│                          │               │
-      │    tout le dossier, .git compris              │               │
-      │                    │                          │               │
-      │                    ├─── mergit:remote ──────────▶│               │
-      │                    │    branche le remote sur C ; réinit du .git
-      │                    │                          │               │
-      │                    ├─── mergit:preview ─────────▶│               │
-      │                    │    ce que le push déposerait             │
-      │                    │                          │               │
-      │                    ├─── mergit:push ────────────▶│               │
-      │                    │    .gitignore respecté ; crée C au besoin
-      │                    │                          │               │
-      │                    ├─── mergit:baseline ─────────┼──────────────▶│
-      │                    │    une seule fois : D vide → clone de C ;
-      │                    │    D en service → photographie de l'existant
-      │                    │                          │               │
-      │                    ├─── mergit:deps ─────────────┼──────────────▶│
-      │                    │    vendor/, node_modules/ — hors git
-      │                    │                          │               │
-      │                    │                          │◀── mergit:diff ──┤
-      │                    │                          │   ce que la fusion
-      │                    │                          │   apporterait │
-      │                    │                          │               │
-      │                    │                          │◀── mergit:merge ─┤
-      │                    │                          │   fetch + fusion,
-      │                    │                          │   sans suppression
+      A                    B                          C                 D
+ POSTE DE DÉV      DOSSIER DÉCOMPRESSÉ           RELAIS (bare)      PRODUCTION
+ votre projet      l'archive, sur le serveur     MERGIT_RELAY_DIR   MERGIT_TARGET_DIR
+      │                    │                          │                 │
+      ╞══ mergit:pack ════▶│                          │                 │
+      │   tout le dossier, .git et vendor/ compris    │                 │
+      │                    │                          │                 │
+      │                    ├── mergit:check ──────────┼────────────────▶│  contrôle, n'écrit rien
+      │                    │                          │                 │
+      │                    ├── mergit:merge --dry-run ▶ référence ─────▶│  simulation : ce qui
+      │                    │                          │ temporaire      │  changerait, conflits prévus
+      │                    │                          │                 │
+      │                    ├── mergit:merge ─────────▶ main ──────────▶│  fusion confirmée, puis
+      │                    │                          │                 │  dépendances, assets, cache
+      │                    │                          │                 │
+      │                    ├── mergit:audit ──────────┼────────────────▶│  si la fusion attend
+      │                    │                          │                 │  des arbitrages ; aussi depuis D
+      │                    │                          │                 │
+      │                    ├── mergit:rollback, mergit:log ────────────▶│  aussi depuis D
 ```
 
-Une fois la production dotée de son dépôt, les commandes de contrôle et de reprise se
-lancent depuis **D**, et n'y touchent qu'à elle :
-
-```
-   mergit:check ─── état de l'environnement, n'applique rien
-
-   mergit:diff ──── ce que la fusion apporterait
-
-   mergit:merge ─┬─ aucun conflit ──▶ fusion finalisée
-              │
-              └─ conflit ────────▶ édition des fichiers, puis :
-                                     mergit:audit  compte les marqueurs et commite
-                                     mergit:abort  abandonne la fusion en cours
-
-   mergit:rollback ─ défait une fusion déjà commitée (tag de sauvegarde posé avant)
-
-   mergit:log ────── quels déploiements sont passés, du plus récent au plus ancien
-```
-
-Le transport se fait par une archive (`mergit:pack`), seul canal disponible quand le
-serveur n'a ni SSH ni Internet. Une fois décompressée, cette copie du projet sert de
-source au dépôt relais.
-
-Le **code** passe ensuite par Git, ce qui donne un différentiel lisible et un
-historique. Les **dépendances** (`vendor/`, `node_modules/`) sont copiées telles
-quelles : elles n'ont pas vocation à être fusionnées fichier par fichier, et une prod
-sans Internet ne peut de toute façon lancer ni `composer install` ni `npm install`.
+- **La livraison part de B**, le dossier décompressé : les deux chemins propres au serveur vivent
+  dans son `.env.local`. `mergit:audit`, `mergit:rollback` et `mergit:log` se lancent depuis B
+  comme depuis la production elle-même : ils travaillent toujours sur la prod. Les réglages du
+  projet (taille de l'archive, exclusions, …) sont dans un YAML versionné.
+- **Le code passe par git** : chaque livraison est un commit sur le relais, chaque déploiement
+  un commit de fusion dans la production. Ce que contient B fait foi, `.gitignore` respecté.
+- **Les dépendances passent à côté** : `vendor/`, `node_modules/` et `assets/vendor/` sont
+  copiés depuis B, après confirmation, et archivés en prod à chaque version de leur fichier de
+  lock. Un rollback les retrouve.
 
 ## Installation
 
-Le paquet n'est pas publié sur Packagist. Déclarez le dépôt dans le `composer.json`
-de l'application :
+Le paquet n'est pas publié sur Packagist. Déclarez le dépôt dans le `composer.json` de
+l'application :
 
 ```json
 {
@@ -97,27 +68,20 @@ puis :
 composer require clchevrin/prod-mergit
 ```
 
-Pour développer le bundle en parallèle d'une application, un dépôt de type `path`
-évite tout aller-retour par le dépôt distant — les modifications sont actives
-immédiatement :
+Pour développer le bundle en parallèle d'une application, un dépôt de type `path` évite tout
+aller-retour par le dépôt distant :
 
 ```json
 {
     "repositories": [
-        {
-            "type": "path",
-            "url": "../chemin/vers/prod-mergit",
-            "options": { "symlink": true }
-        }
+        { "type": "path", "url": "../chemin/vers/prod-mergit", "options": { "symlink": true } }
     ]
 }
 ```
 
 ### Activation du bundle
 
-Symfony ne parcourt pas `vendor/` à la recherche de commandes : il lit la liste des
-bundles déclarés. Le paquet n'ayant pas de recipe Flex, la ligne est à ajouter à la
-main :
+Le paquet n'a pas de recipe Flex : la ligne est à ajouter à la main.
 
 ```php
 // config/bundles.php
@@ -127,68 +91,142 @@ return [
 ];
 ```
 
-Vérifiez ensuite que les commandes répondent :
-
 ```bash
-php bin/console list git
+php bin/console list mergit
 ```
 
-### Variables d'environnement
+Comme `mergit:pack` embarque `vendor/`, le bundle arrive de lui-même dans le dossier décompressé,
+puis dans la production avec la copie des dépendances.
 
-Les deux variables se déclarent dans le `.env.local` — jamais dans un fichier
-versionné, puisque les chemins sont propres à chaque machine.
+### Configuration
+
+La configuration se partage selon ce qui la fait changer : les **chemins** changent d'un serveur à
+l'autre, les **réglages** changent avec le projet.
+
+#### Chemins du serveur : `.env.local` de B
+
+Deux variables, dans le `.env.local` du **dossier décompressé (B)** — jamais dans un fichier
+versionné : une recette et une prod sur deux serveurs n'ont pas les mêmes chemins, et déplacer le
+relais ne doit pas demander une nouvelle livraison.
 
 | Variable | Rôle | Exemple |
 |---|---|---|
-| `HOST_REMOTE_DIR` | Emplacement du dépôt relais *bare* (**C**). Créé au premier `mergit:push`. | `C:/git/relais-monprojet` |
-| `HOST_TARGET_DIR` | Racine de la production (**D**), destination de `mergit:deps` et cible de `mergit:baseline`. | `D:/inetpub/monprojet` |
+| `MERGIT_RELAY_DIR` | Relais *bare* (**C**) : un dossier dédié, absent ou vide la première fois. `mergit:merge` le crée. | `C:/git/relais-facturation` |
+| `MERGIT_TARGET_DIR` | Racine de la production (**D**). | `C:/inetpub/wwwroot/facturation` |
 
-Elles ne sont pas toutes nécessaires partout :
+`mergit:pack` emporte tout le projet, `.env.local` du poste de dév compris : le `.env.local` de B
+est une copie de celui du poste. Les deux lignes peuvent donc être renseignées une fois pour toutes
+sur le poste, ou dans B après décompression. `mergit:init` les écrit pour vous, et `mergit:check`
+dit tout de suite s'il en manque.
 
-| Emplacement | `HOST_REMOTE_DIR` | `HOST_TARGET_DIR` |
+Depuis la production, aucune variable n'est nécessaire : sans `MERGIT_TARGET_DIR`, `check`,
+`audit`, `rollback`, `log` et `merge --abort` travaillent sur le dossier courant, **s'il s'agit
+d'une prod déployée par mergit**. mergit la marque à l'installation, à la « Baseline prod » et à
+chaque fusion (`git config mergit.prod true`, dans la configuration locale du dépôt : rien n'est
+versionné). Ailleurs (poste de dév, dossier décompressé dont le `.env.local` n'est pas renseigné),
+ces commandes s'arrêtent et disent quoi renseigner.
+
+Un relais correspond à **un projet** : `MERGIT_RELAY_DIR` désigne directement le dépôt bare. Pour
+deux projets, deux chemins.
+
+#### Le `.gitignore` du projet
+
+Le projet n'a pas besoin d'être un dépôt git : `mergit:merge` crée lui-même le dépôt dans le
+dossier décompressé. En revanche, c'est son **`.gitignore`** qui décide de ce qui est livré.
+
+Les dossiers de dépendances qu'utilise le projet (`vendor/`, `node_modules/`, `assets/vendor/`,
+dès que le dossier ou son fichier lock existe) doivent y être ignorés : ils ne passent pas par
+git, mergit les archive à part en prod. `mergit:pack`, `mergit:merge` et `mergit:check`
+s'arrêtent sinon, en donnant les lignes à ajouter :
+
+```
+Le .gitignore du projet n'ignore pas vendor/.
+… Ajoutez au .gitignore :
+  /vendor/
+```
+
+Le `.gitignore` du skeleton Symfony convient. Pour le reste (`var/`, `.env.local`…), mergit ne
+vérifie rien : c'est le choix du projet.
+
+#### Réglages du projet : `config/packages/prod_mergit.yaml`
+
+Facultatif et versionné : le même sur le poste et sur tous les serveurs. `mergit:init` l'écrit
+pour vous.
+
+```yaml
+# config/packages/prod_mergit.yaml
+prod_mergit:
+    pack:
+        max_size: 500M          # au-delà, l'archive est supprimée et mergit:pack échoue
+        exclude:                # laissés hors de l'archive (ignorés par le .gitignore)
+            - var/cache
+            - var/log
+    dependencies:
+        keep: 3                 # versions gardées par dossier dans .mergit/deps
+    post_deploy:                # proposées en [o/N] après la fusion, dans l'ordre
+        - doctrine:migrations:migrate
+```
+
+| Clé | Par défaut | Effet |
 |---|---|---|
-| **A** — poste de dév | inutile | inutile |
-| **B** — dossier décompressé | **obligatoire** | **obligatoire** |
-| **D** — production | **obligatoire** | facultative |
+| `pack.max_size` | aucune limite | Taille maximale du zip, comme dans php.ini (`800K`, `500M`, `2G`). |
+| `pack.exclude` | rien | Chemins relatifs à la racine, dossiers ou fichiers, casse ignorée. |
+| `dependencies.keep` | tout garder | Nombre de versions gardées par dossier de dépendances (au moins 1). |
+| `post_deploy` | rien | Commandes du `bin/console` de la prod, avec leurs arguments. |
 
-Sur **A**, seul `mergit:pack` s'exécute et il n'a besoin d'aucune des deux : le
-`.env.local` du poste de dév peut rester tel quel. Sur **B**, les deux sont
-indispensables — `HOST_REMOTE_DIR` pour pousser vers le relais, `HOST_TARGET_DIR`
-parce que `mergit:baseline` et `mergit:deps` visent la production. Sur **D**, seule
-`HOST_REMOTE_DIR` sert réellement ; `HOST_TARGET_DIR` n'y est lue que par `mergit:check`,
-qui vérifie que le dossier existe.
+Une clé inconnue ou une valeur refusée (exclusion de `vendor`, `keep: 0`…) arrête la construction
+du conteneur avec un message qui la désigne.
 
-> **Le point qui casse tout si on le rate :** `HOST_REMOTE_DIR` doit désigner **le
-> même dépôt** vu de **B** et vu de **D**. Un chemin qui diverge entre les deux
-> `.env.local` est la panne la plus fréquente. `mergit:check`, `mergit:merge` et
-> `mergit:remote` la détectent et l'annoncent explicitement.
+### Prérequis
 
-Un relais correspond à **un projet** : `HOST_REMOTE_DIR` pointe directement sur le
-dépôt bare, pas sur un dossier qui en contiendrait plusieurs. Pour déployer deux
-projets, prévoyez deux chemins distincts.
+- PHP 8.1 ou supérieur, avec l'extension `zip` (archives de transfert et de dépendances) ;
+- Symfony 6.4 ou 7.x ;
+- **git 2.38 ou plus récent** sur le serveur (la simulation utilise `git merge-tree --write-tree`) ;
+  en dessous, chaque commande s'arrête d'emblée : « Exécution impossible : Git X détecté, 2.38
+  minimum requis ».
 
-### Récapitulatif de mise en place
+## Déployer, pas à pas
 
-Le bundle doit être installé et activé dans **deux** applications : celle du poste de
-dév — qui devient la copie décompressée **B** après transfert — et celle de la
-production **D**. Comme `mergit:pack` embarque `vendor/`, le bundle arrive de lui-même
-dans **B** ; en **D**, il arrive par `mergit:deps`.
+```bash
+# A — poste de dév
+php bin/console mergit:init                          # une fois : réglages, et chemins si connus
+php bin/console mergit:pack
 
-| | À faire | Une fois pour toutes |
-|---|---|---|
-| **A** | `composer require`, activer le bundle dans `config/bundles.php` | oui |
-| **B** | renseigner `HOST_REMOTE_DIR` et `HOST_TARGET_DIR` dans le `.env.local` | à refaire si le `.env.local` n'est pas transporté |
-| **D** | renseigner `HOST_REMOTE_DIR` dans le `.env.local`, activer le bundle | oui |
+# B — serveur, dans le dossier décompressé
+php bin/console mergit:init                          # si les chemins du serveur manquent
+php bin/console mergit:check                         # rien ne bloque ?
+php bin/console mergit:merge --dry-run               # ce que la fusion changerait
+php bin/console mergit:merge -m "Correctif facture"  # fusion, dépendances, assets, cache
+php bin/console mergit:audit                         # seulement si des conflits attendent
+```
 
-Le `.env.local` de **B** n'est pas celui de **A** : s'il est ignoré par git, il ne
-part pas forcément dans l'archive. Vérifiez-le après chaque décompression — c'est
-`mergit:check` qui le dit le plus vite.
+Le premier déploiement et les suivants suivent la même séquence : `mergit:merge` reconnaît une
+prod nouvelle, une prod en service sans historique git, ou une prod déjà versionnée.
 
-Une production encore vierge n'a ni `vendor/` ni `bin/console` : `mergit:baseline` la
-peuple depuis le relais et `mergit:deps` y dépose les dépendances, tous deux lancés
-depuis **B**. Ce n'est qu'ensuite que **D** peut exécuter ses propres commandes.
+En cas de problème : `mergit:merge --abort` pendant une fusion en conflit, `mergit:rollback` une
+fois la fusion terminée.
 
 ## Les commandes
+
+Chaque question est posée en `[o/N]` : « non » par défaut, et d'office en mode non interactif
+(`-n`). **Rien de ce qui modifie le relais ou la production n'est appliqué sans un « o ».**
+
+### `mergit:init` — poste de dév ou dossier décompressé
+
+Pose les questions de configuration, puis écrit après confirmation. Refusée dans une prod, et en
+`-n`.
+
+1. **Chemins du serveur** : relais et prod. Chaque réponse est contrôlée (chemin absolu, relais
+   absent, vide ou bare, prod différente de ce dossier). Laissés vides, ils ne sont pas écrits :
+   pratique sur le poste quand on ne les connaît pas encore. Dans `.env.local`, seules ces deux
+   lignes changent (remplacées sur place, ou ajoutées) ; le fichier est créé s'il manque. Les
+   chemins sont écrits avec des `/` et entre apostrophes.
+2. **Réglages du projet** : `max_size`, exclusions, `keep`, `post_deploy`, contrôlés avec les mêmes
+   règles que le reste (exclusion ignorée par le `.gitignore`, `keep` au moins 1…). Les listes se
+   saisissent séparées par des virgules. Le fichier complet s'affiche avant la confirmation ; s'il
+   existe déjà, il est **réécrit** (les commentaires ajoutés à la main sont perdus).
+
+Chaque question propose la valeur en place : Entrée la garde, `-` la vide.
 
 ### `mergit:pack` — poste de dév
 
@@ -198,401 +236,318 @@ Archive l'intégralité du projet dans un zip prêt à être transporté sur le 
 php bin/console mergit:pack
 php bin/console mergit:pack D:/transferts
 php bin/console mergit:pack D:/transferts/livraison-du-jour.zip
+php bin/console mergit:pack --exclude=public/uploads --max-size=1G
+php bin/console mergit:pack --no-config
 ```
 
 | Paramètre | Effet |
 |---|---|
-| `destination` (optionnel) | Dossier de sortie, ou chemin complet du `.zip`. Par défaut : la racine du projet. Un chemin relatif est résolu depuis le projet. |
+| `destination` (optionnel) | Dossier de sortie, ou chemin complet du `.zip`. Par défaut : la racine du projet. |
+| `--max-size` | Remplace `pack.max_size` pour ce lancement ; `0` lève la limite. Sans valeur : celle du YAML. |
+| `--exclude` | **S'ajoute** à `pack.exclude` (répétable). Sans valeur : ignorée. |
 
-L'archive contient le **dossier du projet lui-même**, et non son contenu en vrac :
+Rien de renseigné (ni option, ni YAML) : pas de limite de taille, pas d'exclusion.
+| `--no-config` | Ignore le YAML : seules les options comptent. |
+
+L'archive contient le **dossier du projet lui-même** (`monprojet-20261208-153012.zip` →
+`monprojet/…`), et tout ce qu'il contient : le code, `vendor/`, `node_modules/` et `.git`. Le
+`.git` compte : c'est grâce à lui que la livraison vérifie que l'archive contient la dernière
+livraison (voir [À plusieurs sur le même relais](#à-plusieurs-sur-le-même-relais)). Sont laissés
+de côté, et annoncés en fin d'exécution : les exclusions, les liens symboliques et les archives
+déjà produites.
+
+| Lancement (YAML : `var/cache`, `var/log`, `500M`) | Exclusions | Taille max |
+|---|---|---|
+| `mergit:pack` | les 2 du YAML | 500M |
+| `mergit:pack --exclude=public/uploads` | les 2 + `public/uploads` | 500M |
+| `mergit:pack --max-size=0` | les 2 du YAML | aucune |
+| `mergit:pack --no-config --exclude=var/log` | `var/log` | aucune |
+
+**Exclusions refusées**, avant d'écrire quoi que ce soit :
+
+- `.git`, `vendor`, `node_modules`, `assets/vendor`, un de leurs sous-dossiers ou un dossier qui
+  les contient : le serveur en a besoin (garde-fou, dépendances) ;
+- tout chemin présent dans le projet que le **`.gitignore` n'ignore pas** : il fait partie de ce
+  qui est livré. Exclure `docs` alors qu'il n'est pas ignoré le ferait passer pour supprimé : la
+  livraison suivante proposerait de le supprimer de la prod. Un chemin absent du projet (`.idea`
+  sur un poste qui n'en a pas) n'a rien à vérifier.
+
+**Taille maximale.** Elle se mesure sur le zip écrit, pas sur les fichiers : un `vendor/` de
+400 Mo en pèse souvent 120 une fois compressé. Au-delà, l'archive est supprimée, la commande
+échoue et liste ce qui pèse le plus :
 
 ```
-monprojet-20260804-153012.zip
-  └── monprojet/
-        ├── src/
-        ├── vendor/
-        └── ...
+[ERROR] L'archive fait 612.4 Mo, au-delà de la limite de 500.0 Mo (configuration) : elle a été supprimée.
+Le plus lourd, une fois compressé:
+ * public/ — 402.8 Mo
+ * vendor/ — 121.3 Mo
+ * var/ — 64.0 Mo
+ …
 ```
 
-Tout est embarqué, sans exception : le code, `vendor/`, `node_modules/` et `.git`.
-Le `.git` compte : c'est lui qui permet au `mergit:push` lancé depuis le dossier
-décompressé de repartir de l'historique existant, au lieu d'en recréer un neuf à
-chaque transfert — ce qui obligerait ensuite chaque fusion à accepter des histoires
-non liées.
+### `mergit:check` — dossier décompressé ou production
 
-Deux exceptions, volontaires et annoncées en fin d'exécution : les liens symboliques
-(leur cible n'a pas de sens sur une autre machine, et ils feraient boucler le
-parcours) et les archives déjà produites par la commande, qui grossiraient sinon à
-chaque passage. `-v` en donne le détail.
+Passe tout en revue **sans rien écrire** (ni fetch, ni init, ni remote) :
 
-### `mergit:remote` — dans le dossier décompressé
+- git ≥ 2.38, PHP, extension zip ;
+- depuis B : `MERGIT_RELAY_DIR` renseignée, relais valide (ou absent : il sera créé), dernière
+  livraison, dépendances ignorées par le `.gitignore`, historique de l'archive (un projet sans git
+  est normal), garde-fou `Source-HEAD` ;
+- la production : nouvelle, en service sans historique, ou versionnée (dernier commit), fusion en
+  attente, modifications non commitées, remote aligné ;
+- les dépendances (à jour, copie à venir, version introuvable), les archives, `bin/console`.
 
-Branche la copie décompressée sur le relais.
+Elle sort en échec s'il reste un point **bloquant** (relais invalide, archive périmée, fusion en
+attente…), ce qui la rend utilisable dans un script ; les points d'attention n'empêchent pas de
+déployer.
+
+Lancée sur le poste de dév, elle contrôle le projet (`.gitignore`, exclusions de `pack`) et
+signale en bloquant les deux chemins du serveur absents : c'est attendu, ils se renseignent dans
+le dossier décompressé.
+
+### `mergit:merge` — dossier décompressé
 
 ```bash
-php bin/console mergit:remote
-php bin/console mergit:remote mon-relais
+php bin/console mergit:merge --dry-run
+php bin/console mergit:merge -m "Correctif facture"
+php bin/console mergit:merge --abort
 ```
 
-| Paramètre | Effet |
+| Option | Effet |
 |---|---|
-| `name` (optionnel) | Nom du remote, même résolution que pour `mergit:push`. |
+| `--dry-run` | Simulation seule : le rapport, puis arrêt. |
+| `-m`, `--message` | Ajouté au titre de la livraison et du déploiement. |
+| `--abort` | Abandonne une fusion restée en conflit (après confirmation). |
 
-Le `.git` trouvé dans le dossier décompressé vient du poste de dév : son remote pointe
-sur GitHub, ou sur un chemin du poste de dév — jamais sur le relais du serveur. Il
-arrive aussi qu'il n'y ait pas de `.git` du tout, supprimé avant la mise en archive ou
-après la décompression. La commande traite ces deux cas :
+Déroulé :
 
-- dépôt présent → l'URL du remote est posée sur `HOST_REMOTE_DIR` ;
-- dépôt absent → le dépôt est réinitialisé sur `main`, puis le remote ajouté.
+1. **Contrôles** : git, variables, B différent de la prod, aucune fusion en attente en prod,
+   dépendances ignorées par le `.gitignore` de B.
+2. **Préparation** de B (`.git` créé s'il manque) et du relais (créé s'il manque).
+3. **Garde-fou** : l'archive doit contenir la dernière livraison.
+4. **Livraison** : un commit construit *à côté* de B (ni HEAD ni index ne bougent), déposé sur une
+   référence temporaire du relais. `main` n'est pas touché à ce stade.
+5. **Simulation** dans la prod (`git merge-tree`) et **rapport** : nature de la prod, ajouts,
+   modifications, renommages, **suppressions**, **conflits prévus**. `--dry-run` s'arrête là.
+6. `Lancer la fusion dans <prod> ? [o/N]`, puis `Appliquer les N suppression(s) ? [o/N]`.
+7. La livraison passe sur `main` du relais ; puis, selon la prod :
+   - **nouvelle** (dossier absent ou vide) : le dossier est créé si besoin, puis le relais y est
+     cloné ;
+   - **en service sans historique** : son état est photographié (`Baseline prod`), rien n'est
+     écrasé ; chaque fichier présent des deux côtés avec un contenu différent sera en conflit ;
+   - **versionnée** : les modifications faites sur le serveur sont commitées (`Delta prod`).
+8. **Fusion**. Sans conflit : commit `Déploiement 2026-12-08 09:10 — <message>`, avec les
+   trailers `Source-HEAD` (HEAD de dév d'origine) et `Livraison`. Avec conflits : les dépendances
+   de la livraison sont **archivées dans la prod** (rien n'est remplacé), puis viennent la liste
+   (`chemin absolu:ligne`, cliquable dans PhpStorm) et un renvoi vers `mergit:audit`.
+9. **Dépendances, assets, cache, `post_deploy`** (voir plus bas).
 
-Elle ne commite pas, ne pousse pas, et ne crée pas le relais. Elle dit au passage ce
-qu'elle trouve au bout de `HOST_REMOTE_DIR`, ce qui oriente la suite : un relais déjà
-peuplé se relit avec `mergit:preview`, un relais absent sera créé par `mergit:push`.
+Le rapport annonce toujours la nature de la prod, **avant** la question : une faute de frappe
+dans `MERGIT_TARGET_DIR` se voit (« nouvelle prod — le dossier n'existe pas : il sera créé… »).
 
-> Un dépôt réinitialisé repart d'une **histoire neuve**. Si le relais a déjà reçu des
-> commits, `mergit:push` sera refusé — les deux historiques n'ont aucun ancêtre commun.
-> La commande le signale immédiatement plutôt que de laisser le push échouer. Dans ce
-> cas, repartez d'une archive `mergit:pack` contenant le `.git` du poste de dév.
+**Suppressions.** Un fichier absent du dossier décompressé est une suppression : voulue s'il a
+été retiré du projet, symptôme d'une archive incomplète sinon. Elles sont listées une à une et
+confirmées à part ; refusées, les fichiers restent en prod. Un fichier renommé en dév n'est pas
+une suppression.
 
-### `mergit:preview` — dans le dossier décompressé, avant de pousser
+**Conflits.** Les marqueurs n'apparaissent que là où dév **et** prod ont modifié la même zone :
+un fichier modifié seulement en dév est appliqué directement. La relecture complète, c'est le
+rapport, avant la fusion.
 
-Compare le dossier décompressé au relais et détaille ce que `mergit:push` enverrait.
+#### Dépendances, assets, cache, `post_deploy`
 
-```bash
-php bin/console mergit:preview
+Pour chaque dossier présent — `vendor/` (d'après `composer.lock`), `node_modules/`
+(`package-lock.json`), `assets/vendor/` (`importmap.php`) — la version qu'attend le code est
+l'empreinte git de son fichier de lock : la même sur le poste et sur le serveur, quelles que
+soient les fins de ligne.
+
+```
+Dépendances:
+   vendor/ — composer.lock modifié → copie recommandée
+ Copier vendor/ dans la prod ? [o/N]
 ```
 
-| Paramètre | Effet |
-|---|---|
-| `name` (optionnel) | Nom du remote, même résolution que pour `mergit:push`. |
+- La question n'est posée que si la version en place diffère (registre
+  `.mergit/deps/installed.json`) : « absent de la prod », « composer.lock modifié » ou « version
+  en place inconnue ».
+- La copie est **archivée** (`.mergit/deps/vendor-3f9a2c1d0b4e.zip`), extraite à côté, puis mise
+  en place **par renommage** : le site ne tourne jamais sur un dossier à moitié copié. Trois
+  livraisons dont une seule change `composer.lock` donnent deux archives.
+- Si un fichier du dossier est ouvert par le site, le renommage échoue : la commande le dit
+  (« arrêtez le pool IIS de l'application, puis relancez ») et remet l'ancienne version.
+- `vendor/` est mis en place **en dernier**, après `node_modules/` et `assets/vendor/` : lancée
+  depuis la prod, la commande tourne elle-même sur ce `vendor/`, et tout ce qui suit tourne dans
+  des processus séparés, qui démarrent sur le nouveau.
+- Avec `dependencies.keep: 3`, seules les 3 versions les plus récentes de chaque dossier restent
+  dans `.mergit/deps` après une mise en place ; la version en place et celle qu'elle remplace ne
+  sont jamais supprimées. Un rollback plus ancien tombe dans le cas « archive introuvable »
+  (voir `mergit:rollback`).
+- Puis `Recompiler les assets dans public/ (asset-map:compile) ? [o/N]` — seulement si la prod a
+  un `importmap.php`, recommandé quand `importmap.php` ou `assets/` ont changé — et
+  `Vider le cache de la prod (cache:clear) ? [o/N]`.
+- Enfin chaque commande `post_deploy`, dans l'ordre : `Lancer « php bin/console
+  doctrine:migrations:migrate » dans la prod ? [o/N]`. Une commande qui échoue arrête les
+  suivantes : une migration ratée ne doit pas être suivie d'un traitement qui compte sur elle.
 
-C'est le pendant de `mergit:diff`, un cran plus tôt dans la chaîne : `mergit:diff` se lance
-en prod et montre ce que la fusion apporterait, `mergit:preview` se lance sur le serveur
-et montre ce que l'envoi déposerait sur le relais — nouveaux fichiers, modifications,
-renommages, suppressions.
+Toutes ces commandes sont lancées avec le `bin/console` de la prod, `--no-interaction` (la
+question a déjà été posée), et **sans** les variables chargées depuis le `.env.local` de B : un
+`APP_ENV=dev` dans B ne doit pas décider du cache de la prod.
 
-La comparaison porte sur le **contenu réel du dossier**, et pas seulement sur ce qui y
-est commité : c'est bien ce que `mergit:push` enverrait, puisqu'il commence par un
-`git add -A`. Le `.gitignore` est respecté, `vendor/` et `node_modules/` restent donc
-en dehors. L'inventaire est construit dans un index git jetable : l'index du dépôt
-n'est pas modifié, aucun fichier n'est touché.
+Quand la prod est déjà à jour, `mergit:merge` ne propose que les dépendances restées en retard.
 
-Deux avertissements valent le détour :
+### `mergit:audit` — dossier décompressé ou production
 
-- les fichiers présents sur le relais et absents du dossier partiraient comme des
-  **suppressions** — le signe habituel d'une archive incomplète ;
-- si le relais a des commits absents du dossier, l'archive décompressée est
-  **périmée** et `mergit:push` sera refusé (non fast-forward). Mieux vaut repartir d'un
-  `mergit:pack` à jour que de forcer l'envoi.
-
-### `mergit:push` — poste de dév
-
-Commite l'état courant du projet et le pousse vers le relais. Crée le dépôt du
-projet et le relais s'ils n'existent pas encore.
-
-```bash
-php bin/console mergit:push
-php bin/console mergit:push mon-relais -m "Correctif facturation"
-```
-
-| Paramètre | Effet |
-|---|---|
-| `name` (optionnel) | Nom du remote. Par défaut : dernier segment de `HOST_REMOTE_DIR`, sinon le champ `name` du `composer.json`, sinon le nom du dossier. |
-| `-m`, `--message` | Message de commit. Par défaut : `Déploiement <date>`. |
-
-Le `.gitignore` du projet est respecté : `vendor/` et `node_modules/` restent en
-dehors de Git.
-
-### `mergit:merge` — production
-
-Récupère le relais et fusionne dans la production. Recrée le `.git` et le remote
-s'ils ont disparu.
-
-```bash
-php bin/console mergit:merge
-php bin/console mergit:merge --delete
-```
-
-| Paramètre | Effet |
-|---|---|
-| `name` (optionnel) | Nom du remote, même résolution que pour `mergit:push`. |
-| `--delete` | Laisse les suppressions faites en dév se propager. |
-
-**Par défaut, aucune suppression n'est propagée.** Un fichier effacé côté dév est
-restauré en production. C'est volontairement conservateur : sur une prod qu'on ne
-peut pas restaurer facilement, mieux vaut un fichier orphelin qu'un fichier manquant.
-Utilisez `--delete` quand vous voulez réellement aligner la prod.
-
-Les modifications faites directement sur le serveur et non commitées sont
-automatiquement enregistrées avant la fusion, sous le message `Delta prod` — sans
-quoi Git refuserait de fusionner.
-
-En cas de conflit, la commande liste les fichiers concernés et s'arrête. Éditez-les,
-puis lancez `mergit:audit`.
-
-### `mergit:audit` — production, après un conflit
-
-Compte les marqueurs `<<<<<<<` restants, fichier par fichier. Tant qu'il en reste,
-elle affiche la liste. Quand tout est résolu, elle crée le commit de fusion final.
+Boucle une fusion restée en conflit. Elle audite **toujours la prod**, d'où qu'on la lance : depuis
+B, celle de `MERGIT_TARGET_DIR` ; depuis la prod, le dossier courant. Pratique quand on arbitre
+les marqueurs avec un éditeur ouvert sur le serveur : le terminal est déjà au bon endroit.
 
 ```bash
 php bin/console mergit:audit
 ```
 
-### `mergit:deps` — copie des dépendances
+Une exception : si un marqueur casse le démarrage de `bin/console` dans la prod (conflit dans
+`src/Kernel.php`, un fichier de `config/`…), aucune commande n'y démarre plus. L'audit se lance
+alors depuis B, dont le code n'a pas de marqueurs. Depuis la prod, c'est aussi la version de
+mergit installée en prod qui tourne, pas celle de la livraison.
 
-Copie en **miroir** les dossiers de dépendances vers la production : ce qui a
-disparu de la source disparaît de la destination.
+- **Marqueurs** `<<<<<<<` : à arbitrer dans les fichiers, désignés par `chemin absolu:ligne`.
+- **Fichier supprimé d'un côté, modifié de l'autre**, et **binaire modifié des deux côtés** :
+  aucune marque dans le fichier, donc une question par fichier.
 
-```bash
-php bin/console mergit:deps
-php bin/console mergit:deps assets-compiles
-```
-
-| Paramètre | Effet |
+| Conflit | Choix |
 |---|---|
-| `dirs` (optionnel, multiple) | Dossiers à copier. Par défaut : `vendor` et `node_modules`. |
+| supprimé en dév, modifié en prod | garder la version prod · le supprimer, comme en dév · plus tard |
+| supprimé en prod, modifié en dév | le laisser supprimé, comme en prod · reprendre la version dév · plus tard |
+| binaire modifié des deux côtés | garder la version prod · prendre la version dév · plus tard |
 
-### `mergit:baseline` — une seule fois, depuis le dossier décompressé
+« plus tard » est la réponse par défaut, et celle de `-n`. Tant que quelque chose attend,
+l'audit liste ce qui reste ; on le relance après chaque série d'arbitrages.
 
-Prépare une production qui n'a pas encore de dépôt Git : initialisation, remote vers
-le relais, première récupération.
+Quand plus rien n'attend, le commit de déploiement est créé avec le message préparé par
+`mergit:merge`. **Seuls les fichiers de la fusion sont indexés** : un document déposé en prod
+pendant l'arbitrage n'entre pas dans le commit de déploiement (un rollback l'effacerait sinon) ;
+il partira au prochain `Delta prod`. Viennent ensuite dépendances, assets, cache et commandes
+`post_deploy`, comme après `mergit:merge`. Les dépendances viennent des archives que
+`mergit:merge` a préparées dans la prod au moment du conflit : l'audit les trouve même lancé depuis
+la prod, qui ne sait pas où est B.
 
-```bash
-php bin/console mergit:baseline
-```
+### `mergit:rollback` — dossier décompressé ou production
 
-| Paramètre | Effet |
-|---|---|
-| `name` (optionnel) | Nom du remote, même résolution que pour `mergit:push`. |
-
-C'est la **seule commande du flux prod à ne pas travailler dans le dossier d'où on la
-lance** : elle agit sur `HOST_TARGET_DIR`. La raison est mécanique — si la production
-a besoin d'une baseline, c'est qu'elle n'a pas encore de dépôt, donc peut-être pas non
-plus de `bin/console` ni de `vendor/`. On ne peut pas ouvrir un terminal utile dans un
-dossier qui ne contient pas encore l'application. Elle se lance donc depuis la copie
-décompressée, et vise la prod.
-
-La suite dépend de ce qu'elle trouve :
-
-- **production vierge** (aucun fichier) — elle reçoit directement le contenu du
-  relais et devient un clone à part entière. Rien ne peut être écrasé, puisqu'il n'y
-  a rien. Bénéfice durable : les déploiements suivants seront de simples avances
-  rapides, sans histoires non liées ni conflit artificiel ;
-- **production déjà en service** (des fichiers, mais pas de dépôt) — son état actuel
-  est photographié dans un commit `Baseline prod` et devient le point de départ. Rien
-  n'est écrasé, et la commande s'arrête là : confronter cet état au relais est le
-  travail de `mergit:merge`.
-
-Si la production possède déjà un `.git`, la commande refuse de s'exécuter — la
-baseline a déjà été posée, c'est `mergit:merge` qu'il faut lancer, depuis la production.
-
-## Contrôler, relire, revenir en arrière
-
-### `mergit:check` — avant toute opération
-
-Passe l'environnement en revue sans rien appliquer : `git` dans le `PATH`, variables
-définies, relais valide, remote aligné sur `HOST_REMOTE_DIR`, fusion restée en
-suspens, écart de commits avec le relais.
-
-```bash
-php bin/console mergit:check
-```
-
-C'est la commande qui attrape la panne la plus fréquente — un `HOST_REMOTE_DIR` qui
-diverge entre les deux `.env.local` — avant qu'on ne touche à la production. Elle
-sort en échec s'il reste un point bloquant, donc elle s'utilise aussi dans un script.
-
-### `mergit:diff` — relire avant de fusionner
-
-Affiche les commits en attente sur le relais et les fichiers qui seraient ajoutés,
-modifiés, renommés ou supprimés. Rien n'est appliqué : la récupération se fait vers
-`FETCH_HEAD`, sans toucher à la configuration du dépôt.
-
-```bash
-php bin/console mergit:diff
-```
-
-| Paramètre | Effet |
-|---|---|
-| `name` (optionnel) | Nom du remote, même résolution que pour `mergit:push`. |
-
-Les suppressions sont listées à part, avec le rappel que `mergit:merge` les bloque par
-défaut.
-
-### `mergit:abort` — sortir d'une fusion en conflit
-
-Abandonne la fusion en cours et remet les fichiers dans l'état qu'ils avaient juste
-avant, marqueurs de conflit compris.
-
-```bash
-php bin/console mergit:abort
-```
-
-Le commit `Delta prod` créé par `mergit:merge` est conservé : il protège les
-modifications faites directement sur le serveur.
-
-### `mergit:rollback` — défaire une fusion terminée
-
-Repère le dernier commit de fusion, montre ce qui va être retiré, demande
-confirmation, pose un tag `avant-rollback-<horodatage>` puis ramène la production à
-son état antérieur.
+Ramène la prod à l'état d'avant le dernier déploiement.
 
 ```bash
 php bin/console mergit:rollback
+php bin/console mergit:rollback --annuler
 ```
 
-L'opération reste réversible grâce au tag. En revanche, seul ce qui est suivi par Git
-revient en arrière : les dépendances copiées par `mergit:deps` restent dans la version
-déployée. Pour une fusion **non terminée**, c'est `mergit:abort` qu'il faut.
+1. L'état visé est le premier parent de la dernière fusion ; ce qui sera quitté est listé.
+2. Après confirmation, les fichiers suivis modifiés sur le serveur sont commités (`Delta prod`),
+   un tag `avant-rollback-AAAAMMJJ-HHMMSS` garde l'état quitté, puis `reset --hard`. Les fichiers
+   non suivis ou ignorés (documents déposés, `var/`) ne sont pas touchés.
+3. Les dépendances reviennent à la version qu'attend le code visé, depuis leurs archives. Si une
+   archive a été supprimée à la main : choix entre **annuler le rollback** (par défaut, et en
+   `-n`) et **ramener le code en gardant les dépendances actuelles**.
+4. `asset-map:compile` et `cache:clear` sont proposés. Les commandes `post_deploy` ne le sont
+   pas : **un rollback ramène le code, pas la base de données**. Après une migration Doctrine, le
+   schéma reste dans son nouvel état ; c'est à vous de décider s'il faut la défaire
+   (`doctrine:migrations:migrate prev`), avant le rollback, tant que le code qui la connaît est
+   encore en place.
 
-### `mergit:log` — quelle version est en production
+`--annuler` revient sur le dernier rollback (au tag `avant-rollback-…`), en posant à son tour un
+tag `avant-annulation-…`. Rien n'est jamais perdu : chaque état quitté reste dans un tag.
 
-Liste les commits de fusion, c'est-à-dire les déploiements, du plus récent au plus
-ancien. Le dernier commit du dépôt est rappelé à part, car il peut être postérieur
-(un `Delta prod`).
+Pourquoi `reset` et pas `git revert` : une fusion annulée par revert reste « déjà fusionnée »,
+et la livraison suivante ne réappliquerait pas son contenu.
+
+### `mergit:log` — dossier décompressé ou production
 
 ```bash
 php bin/console mergit:log
 php bin/console mergit:log 30
 ```
 
-| Paramètre | Effet |
+La ligne principale de la prod, du plus récent au plus ancien :
+
+| Type | Ce que c'est |
 |---|---|
-| `limit` (optionnel) | Nombre de déploiements affichés. Par défaut : `10`. |
+| Déploiement | commit de fusion, avec le HEAD de dév d'origine (colonne « Source (dév) ») |
+| Delta prod | modifications faites sur le serveur, commitées avant une fusion ou un rollback |
+| Baseline | état d'une prod en service, photographié avant son premier déploiement |
+| Livraison | prod installée par clone du relais |
 
-## Qui tourne où
-
-| | Emplacement | Se lance depuis là |
-|---|---|---|
-| **A** | poste de dév | `mergit:pack` |
-| **B** | dossier décompressé sur le serveur | `mergit:remote`, `mergit:preview`, `mergit:push`, `mergit:baseline`, `mergit:deps` |
-| **C** | dépôt relais *bare* (`HOST_REMOTE_DIR`) | rien — c'est une destination |
-| **D** | racine de la prod (`HOST_TARGET_DIR`) | `mergit:check`, `mergit:diff`, `mergit:merge`, `mergit:audit`, `mergit:abort`, `mergit:rollback`, `mergit:log` |
-
-Chaque commande travaille dans le dossier d'où on la lance, à deux exceptions près
-qui se lancent depuis **B** mais écrivent dans **D** : `mergit:deps`, qui copie les
-dépendances, et `mergit:baseline`, parce qu'une prod encore vierge n'a pas de
-`bin/console` à exécuter.
-
-## Premier déploiement
-
-```bash
-# A — poste de dév
-php bin/console mergit:pack       # archive de transfert
-
-# B — serveur, dans le dossier décompressé
-php bin/console mergit:remote     # y a-t-il un relais au bout de HOST_REMOTE_DIR ?
-php bin/console mergit:preview    # relecture de ce qui partirait
-php bin/console mergit:push       # crée le relais au besoin, et envoie
-php bin/console mergit:baseline   # prépare la prod (agit sur D)
-php bin/console mergit:deps       # copie vendor/ et node_modules/ vers D
-
-# D — production
-cd D:/inetpub/monprojet
-php bin/console mergit:check      # contrôle de l'environnement
-php bin/console mergit:diff       # relecture de ce qui va changer
-php bin/console mergit:merge
-php bin/console mergit:audit      # seulement s'il y a eu des conflits
-```
-
-`mergit:baseline` ne sert qu'une fois : les déploiements suivants reprennent la même
-séquence sans elle.
-
-En cas de problème : `mergit:abort` pendant une fusion en conflit, `mergit:rollback` une
-fois la fusion terminée.
+Puis les retours arrière (tags `avant-rollback-…`, `avant-annulation-…`) et, s'il y en a une, la
+fusion qui attend ses arbitrages.
 
 ## À plusieurs sur le même relais
 
-Le relais est un dépôt *bare* : il n'a pas de copie de travail, donc il ne fusionne
-jamais rien. Il accepte une référence ou il la refuse. **Une divergence entre deux
-postes de dév ne peut pas l'abîmer.**
+Chaque livraison note dans le trailer `Source-HEAD` le commit de dév dont l'archive est issue.
+À la livraison suivante, `mergit:merge` vérifie que l'historique de la nouvelle archive contient
+ce commit.
 
-Si un collègue a déjà poussé et que votre archive ne descend pas de son commit, le
-push est refusé :
-
-```
- ! [rejected]        HEAD -> main (non-fast-forward)
-```
-
-Le refus est atomique : le relais reste exactement dans l'état où il était, sans rien
-garder de la tentative. La production peut donc continuer à déployer ce qui s'y
-trouve déjà — le blocage d'un poste n'immobilise pas le déploiement.
-
-`mergit:preview`, lancé dans le dossier décompressé, annonce ce refus **avant** qu'il ne
-se produise : il compte les commits présents sur le relais et absents de la copie, et
-recommande de repartir d'une archive à jour plutôt que de forcer.
-
-### La réconciliation se fait sur le poste de dév
-
-Vous récupérez le travail de votre collègue par votre dépôt habituel (GitHub, GitLab,
-un partage réseau…), vous résolvez là où vous avez vos outils, puis vous refaites un
-`mergit:pack`. Le push passe alors, et le relais contient les deux contributions.
-
-> **Ne fusionnez pas le relais dans le dossier décompressé.** Mécaniquement, ça
-> marche. Mais `mergit:merge` y appliquerait sa protection contre les suppressions —
-> conçue pour la production, où un fichier manquant coûte plus cher qu'un fichier
-> orphelin. Elle restaurerait silencieusement les fichiers que votre collègue avait
-> volontairement supprimés, avant de les repousser sur le relais.
-
-### Le délai est le vrai facteur de risque
-
-Le refus de push, lui, se règle en une commande. Les conflits, eux, grossissent avec
-l'attente, et à deux endroits :
-
-- **sur le poste de dév**, à la récupération du travail des autres — c'est du git
-  ordinaire, mais plus l'écart entre deux archives est grand, plus la fusion a de
-  chances de porter sur les mêmes fichiers ;
-- **en production**, entre un correctif appliqué directement sur le serveur et les
-  déploiements accumulés. Le correctif devient un commit `Delta prod` ; si le
-  déploiement suivant arrive après plusieurs versions d'écart, il touchera plus
-  probablement les mêmes lignes :
+Cas concret : un premier poste livre une v2 (ajoute `Export.php`, modifie
+`FactureController.php`). Un autre poste packe ensuite depuis une branche qui n'a pas la v2. Sans contrôle, sa livraison
+annulerait la modification du contrôleur sans rien dire. Avec :
 
 ```
-ligne A
-<<<<<<< HEAD
-HOTFIX prod
-=======
-ligne B modifiée v3
->>>>>>> relais/main
-ligne C
+L'archive ne contient pas la livraison du 08/12/2026 à 09:10 (« Livraison … — v2 »).
+… Récupérez-la en dév (commit abc1234), puis refaites un « mergit:pack ».
 ```
 
-D'où la règle qui vaut pour les deux : packez depuis une branche à jour, et déployez
-souvent. Un déploiement fréquent est un déploiement sans histoire.
+Il n'y a pas d'échappatoire (`--force`) : pour revenir en arrière, c'est `mergit:rollback` en prod,
+ou un `git revert` en dév — qui garde l'historique et passe le garde-fou.
+
+Un projet livré sans git n'a rien à vérifier : c'est un fonctionnement normal, et seul le rapport
+du `--dry-run` montre alors ce qui changerait. Si la dernière livraison venait d'un projet
+versionné et que la nouvelle archive n'a pas de `.git`, la commande l'annonce et demande de relire
+le rapport avec attention.
+
+Deux `mergit:merge` lancés au même moment sur le même relais ne se marchent pas dessus : le
+second à poser sa livraison est refusé (« relancez »), et une simulation dont la référence a été
+remplacée entre-temps le détecte.
+
+## Ce que mergit écrit en production
+
+- dans `.git` : les commits `Baseline prod`, `Delta prod` et `Déploiement`, les tags
+  `avant-rollback-…` et `avant-annulation-…`, le remote vers le relais, la marque `mergit.prod`
+  dans la configuration locale ;
+- dans `.mergit/deps/` : les archives des dépendances et le registre `installed.json`.
+  `.mergit/` est exclu de git (`.git/info/exclude`) : un `Delta prod` n'embarque jamais
+  d'archives. Une archive peut être supprimée à la main, ou par `dependencies.keep` : la version
+  est alors perdue pour le rollback, qui le dira au lieu d'échouer.
+
+Sur un serveur où git n'a jamais été configuré, les commits de mergit sont signés
+`prod-mergit <mergit@localhost>` plutôt que d'échouer sur « Please tell me who you are ».
 
 ## Verbosité
 
 | Niveau | Ce qui s'affiche |
 |---|---|
 | normal | Les étapes et leur résultat |
-| `-v` | En plus, chaque commande `git` exécutée |
-| `-vv` | En plus, la sortie brute de chaque commande `git` |
+| `-v` | En plus, chaque commande `git` exécutée et son dossier |
+| `-vv` | En plus, la sortie de chaque commande `git` et de `bin/console` |
+| `-q` | Seulement les erreurs, sur la sortie d'erreur ; les questions `[o/N]` prennent « non » |
+| `--silent` | Rien, pas même les erreurs : seul le code de retour renseigne |
+
+`mergit:pack` ajoute à `-v` le détail des éléments laissés hors du zip (20 au plus par liste), et à
+`-vv` ce que le `.gitignore` fait de chaque chemin contrôlé (`vendor/ : ignoré`) et les listes
+complètes.
 
 ## Développement
 
 ```bash
 composer install
-composer test
+composer analyse   # PHPStan, niveau max
+composer test      # PHPUnit
 ```
 
-La suite monte de vrais dépôts Git dans un dossier temporaire : les tests
-d'intégration vérifient le cycle complet dév → relais → prod, dont la protection
-contre les suppressions. Comptez environ deux minutes.
-
-## Prérequis
-
-- PHP 8.1 ou supérieur
-- l'extension PHP `zip` (pour `mergit:pack`)
-- Symfony 6.4 ou 7.x
-- `git` accessible dans le `PATH`, côté dév **et** côté production
+La suite monte de vrais dépôts git dans un dossier temporaire (dossier décompressé, relais,
+prod) et rejoue les déploiements de bout en bout : comptez une vingtaine de minutes sous
+Windows. Pour itérer, `vendor/bin/phpunit --filter GitMergeCommandTest`.
 
 ## Licence
 
-Distribué sous [EUPL-1.2](LICENSE) — licence publique de l'Union européenne,
-homologuée pour les administrations françaises. Usage libre ; toute redistribution
-d'une version modifiée doit rester sous la même licence, avec mention des
-modifications.
+Distribué sous [EUPL-1.2](LICENSE) — licence publique de l'Union européenne, homologuée pour les
+administrations françaises. Usage libre ; toute redistribution d'une version modifiée doit rester
+sous la même licence, avec mention des modifications.
 
 Copyright (c) 2026 Communauté d'agglomération du Saint-Quentinois

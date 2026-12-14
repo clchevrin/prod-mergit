@@ -1,0 +1,91 @@
+<?php
+
+/*
+ * Ce fichier fait partie du paquet prod-mergit.
+ *
+ * Copyright (c) 2026 Communauté d'agglomération du Saint-Quentinois
+ *
+ * Licensed under the EUPL
+ *
+ * Vous pouvez obtenir une copie de la Licence à l'adresse :
+ * https://interoperable-europe.ec.europa.eu/collection/eupl/eupl-text-eupl-12
+ *
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+
+declare(strict_types=1);
+
+namespace Clchevrin\ProdMergit\Service;
+
+use Clchevrin\ProdMergit\Exception\DeploymentException;
+
+/**
+ * Retour arrière de la prod : avant le dernier déploiement, ou avant le dernier rollback.
+ *
+ * Le retour se fait par « reset --hard », après un tag sur l'état courant. Pas de checkout d'un ancien
+ * commit (HEAD détaché : un Delta prod fait ensuite serait perdu au retour) ni de « git revert » (une
+ * fusion annulée par revert reste « déjà fusionnée » : la livraison suivante ne réappliquerait pas son
+ * contenu). Les fichiers non suivis ou ignorés (uploads, var/, vendor/) ne sont pas touchés.
+ */
+final class ProdRollback
+{
+    /** Préfixe du tag posé avant un rollback ; « --annuler » y revient. */
+    public const TAG_PREFIX = 'avant-rollback-';
+
+    /** Préfixe du tag posé avant l'annulation d'un rollback, pour pouvoir revenir sur l'annulation elle-même. */
+    public const UNDO_TAG_PREFIX = 'avant-annulation-';
+
+    /** @param GitRunner $git Exécution de git. */
+    public function __construct(private readonly GitRunner $git) {}
+
+    /**
+     * Dernier déploiement : dernière fusion sur la ligne principale de la prod.
+     *
+     * Seuls les premiers parents comptent : une fusion faite en dév et transportée par une ancienne
+     * livraison n'est pas un déploiement.
+     *
+     * @return string|null Commit de fusion, null si la prod n'en a reçu aucune.
+     *
+     * @throws DeploymentException
+     */
+    public function lastMerge(string $prodDir): ?string
+    {
+        $sha = $this->git->mustRun(['rev-list', '--first-parent', '--merges', '-n', '1', 'HEAD'], $prodDir, "Lecture de l'historique de la prod impossible.");
+
+        return '' === $sha ? null : $sha;
+    }
+
+    /**
+     * @return string|null Dernier tag posé par un rollback (horodatage le plus récent), null s'il n'y en a aucun.
+     *
+     * @throws DeploymentException
+     */
+    public function lastRollbackTag(string $prodDir): ?string
+    {
+        $tag = $this->git->mustRun(
+            ['for-each-ref', '--sort=-refname', '--count=1', '--format=%(refname:short)', 'refs/tags/' . self::TAG_PREFIX . '*'],
+            $prodDir,
+            'Lecture des tags de la prod impossible.',
+        );
+
+        return '' === $tag ? null : $tag;
+    }
+
+    /**
+     * Pose un tag sur l'état courant, puis ramène la prod au commit visé.
+     *
+     * @param string $tagPrefix {@see self::TAG_PREFIX} ou {@see self::UNDO_TAG_PREFIX}.
+     *
+     * @return string Tag posé : il garde l'état quitté.
+     *
+     * @throws DeploymentException
+     */
+    public function resetTo(string $prodDir, string $target, string $tagPrefix): string
+    {
+        $tag = $tagPrefix . date('Ymd-His');
+        $this->git->mustRun(['tag', $tag, 'HEAD'], $prodDir, "Pose du tag de sauvegarde « {$tag} » impossible : rien n'a été modifié.");
+        $this->git->mustRun(['reset', '--quiet', '--hard', $target], $prodDir, "Retour à l'état visé impossible.");
+
+        return $tag;
+    }
+}

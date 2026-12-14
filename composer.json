@@ -1,6 +1,6 @@
 {
     "name": "clchevrin/prod-mergit",
-    "description": "Permet de créer un dépôt Git relais sur un serveur après le transfert complet du dossier du projet. Le paquet permet ensuite de fusionner proprement les modifications avec le dépôt de production, tout en visualisant les changements avant leur intégration, sans impacter la version en production.",
+    "description": "Déploie une application Symfony sur un serveur sans accès réseau : l'archive du projet est livrée à la prod par un dépôt git relais, avec simulation préalable, fusion confirmée, suivi des conflits, dépendances archivées et retour arrière.",
     "type": "symfony-bundle",
     "license": "EUPL-1.2",
     "keywords": ["git", "deploiement", "symfony", "console", "air-gapped"],
@@ -21,6 +21,7 @@
         "symfony/process": "^6.4 || ^7.0"
     },
     "require-dev": {
+        "phpstan/phpstan": "^2.3",
         "phpunit/phpunit": "^10.5"
     },
     "autoload": {
@@ -34,7 +35,8 @@
         }
     },
     "scripts": {
-        "test": "phpunit"
+        "test": "phpunit",
+        "analyse": "phpstan analyse --memory-limit=1G"
     },
     "config": {
         "sort-packages": true

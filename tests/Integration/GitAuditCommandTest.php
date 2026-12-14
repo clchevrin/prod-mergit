@@ -15,13 +15,20 @@ declare(strict_types=1);
 namespace Clchevrin\ProdMergit\Tests\Integration;
 
 use Clchevrin\ProdMergit\Command\GitAuditCommand;
-use Clchevrin\ProdMergit\Command\GitMergeCommand;
-use Clchevrin\ProdMergit\Command\GitPushCommand;
+use Clchevrin\ProdMergit\Service\ConflictInspector;
+use Clchevrin\ProdMergit\Service\DependencyStore;
+use Clchevrin\ProdMergit\Service\GitRunner;
+use Clchevrin\ProdMergit\Service\MergitContext;
+use Clchevrin\ProdMergit\Service\ProdConsole;
+use Clchevrin\ProdMergit\Service\ProdMerger;
 use PHPUnit\Framework\Attributes\CoversClass;
 use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Tester\CommandTester;
 
 /**
- * Reprise après conflit : comptage des marqueurs et finalisation du merge.
+ * Reprise après conflit : liste de ce qui reste, questions pour les conflits sans marqueur, commit de déploiement.
+ *
+ * Les conflits sont fabriqués directement avec git : l'audit ne dépend ainsi d'aucune autre commande.
  */
 #[CoversClass(GitAuditCommand::class)]
 final class GitAuditCommandTest extends GitWorkspaceTestCase
@@ -31,9 +38,7 @@ final class GitAuditCommandTest extends GitWorkspaceTestCase
         $dir = $this->workspace . '/pas-un-depot';
         $this->filesystem->mkdir($dir);
 
-        $tester = $this->runCommand(new GitAuditCommand($dir));
-
-        self::assertSame(Command::FAILURE, $tester->getStatusCode());
+        self::assertSame(Command::FAILURE, $this->audit($dir)->getStatusCode());
     }
 
     public function testItReportsNothingToDoWhenNoMergeIsInProgress(): void
@@ -42,61 +47,153 @@ final class GitAuditCommandTest extends GitWorkspaceTestCase
         $this->initRepository($dir);
         $this->writeFile($dir, 'a.txt', 'contenu');
         $this->commitAll($dir, 'Baseline');
+        $this->markAsProd($dir);
 
-        $tester = $this->runCommand(new GitAuditCommand($dir));
+        $tester = $this->audit($dir);
 
         self::assertSame(Command::SUCCESS, $tester->getStatusCode());
-        self::assertStringContainsString('Aucun merge en cours', $tester->getDisplay());
+        self::assertStringContainsString('Aucune fusion en cours', $tester->getDisplay());
     }
 
-    public function testItListsRemainingConflictsThenFinalisesOnceResolved(): void
+    public function testWithoutTargetItOnlyRunsInAProdDeployedByMergit(): void
     {
-        [$dev, $prod, $relay] = $this->buildConflictingRepositories();
+        // Poste de dév, ou dossier décompressé dont le .env.local n'a pas été renseigné.
+        $dir = $this->workspace . '/appli';
+        $this->initRepository($dir);
+        $this->commitChanges($dir, ['a.txt' => "contenu\n"], 'Dév');
 
-        $this->setEnvironmentVariable('HOST_REMOTE_DIR', $relay);
-        $this->setEnvironmentVariable('HOST_TARGET_DIR', $prod);
+        $tester = $this->audit($dir);
 
-        $this->runCommand(new GitPushCommand($dev), ['name' => 'demo']);
-        $this->runCommand(new GitMergeCommand($prod), ['name' => 'demo']);
-
-        // Le merge doit avoir laissé un conflit ouvert sur le fichier partagé.
-        $audit = $this->runCommand(new GitAuditCommand($prod));
-        self::assertSame(Command::SUCCESS, $audit->getStatusCode());
-        self::assertStringContainsString('partage.txt', $audit->getDisplay());
-        self::assertStringContainsString('conflit', $audit->getDisplay());
-
-        // On résout à la main, comme le ferait la personne en production.
-        file_put_contents($prod . '/partage.txt', "version arbitrée\n");
-
-        $final = $this->runCommand(new GitAuditCommand($prod));
-        self::assertSame(Command::SUCCESS, $final->getStatusCode(), $final->getDisplay());
-        self::assertStringContainsString('finalisé', $final->getDisplay());
-
-        // Plus aucun merge en cours : MERGE_HEAD a disparu.
-        self::assertFalse(
-            $this->git(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], $prod)->isSuccessful(),
-            'Le merge aurait dû être finalisé.',
-        );
+        self::assertSame(Command::FAILURE, $tester->getStatusCode());
+        self::assertStringContainsString("n'est pas une prod déployée par mergit", (string) preg_replace('/\s+/', ' ', $tester->getDisplay()));
     }
+
+    public function testItLocatesTheMarkersThenFinalisesWithThePreparedMessage(): void
+    {
+        $prod = $this->conflictingMerge(['partage.txt' => "version commune\n"], ['partage.txt' => "version prod\n"], ['partage.txt' => "version dev\n"]);
+        file_put_contents("{$prod}/.git/MERGE_MSG", "Déploiement 2026-12-08 09:10 — correctif\n\nLivraison: abc123\n");
+
+        $first = $this->audit($prod);
+
+        self::assertSame(Command::SUCCESS, $first->getStatusCode(), $first->getDisplay());
+        self::assertStringContainsString("{$prod}/partage.txt:1 — 1 bloc(s) à arbitrer", $first->getDisplay());
+        self::assertTrue($this->inProgress($prod), 'Il reste un marqueur : rien ne doit être commité.');
+
+        // Arbitrage à la main ; pendant ce temps, un agent dépose un document en prod.
+        file_put_contents("{$prod}/partage.txt", "version arbitrée\n");
+        $this->writeFile($prod, 'public/documents/arrete-2026-118.pdf', 'pdf');
+
+        $final = $this->audit($prod);
+
+        self::assertSame(Command::SUCCESS, $final->getStatusCode(), $final->getDisplay());
+        self::assertStringContainsString('Fusion bouclée', $final->getDisplay());
+        self::assertFalse($this->inProgress($prod));
+        self::assertSame('Déploiement 2026-12-08 09:10 — correctif', $this->gitOutput(['log', '-1', '--format=%s'], $prod));
+        self::assertSame('abc123', $this->gitOutput(['show', '--no-patch', '--format=%(trailers:key=Livraison,valueonly)', 'HEAD'], $prod));
+        self::assertSame('?? public/', $this->gitOutput(['status', '--porcelain'], $prod), 'Le document partira au prochain Delta prod.');
+    }
+
+    public function testConflictsWithoutMarkersAreSettledByQuestions(): void
+    {
+        // Export.php supprimé en dév mais corrigé en prod ; Rapport.php supprimé en prod mais modifié en dév ;
+        // logo.png modifié des deux côtés.
+        $prod = $this->conflictingMerge(
+            ['src/Export.php' => "export\n", 'src/Rapport.php' => "rapport\n", 'public/logo.png' => "\x89PNG\x00base"],
+            ['src/Export.php' => "export corrigé en prod\n", 'src/Rapport.php' => null, 'public/logo.png' => "\x89PNG\x00prod"],
+            ['src/Export.php' => null, 'src/Rapport.php' => "rapport v2\n", 'public/logo.png' => "\x89PNG\x00dev"],
+        );
+
+        // Supprimer Export.php comme en dév, reprendre Rapport.php de la dév, garder le logo de la prod.
+        $tester = $this->audit($prod, ['1', '1', '0']);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertStringContainsString('Fusion bouclée', $tester->getDisplay());
+        self::assertSame("public/logo.png\nsrc/Rapport.php", $this->gitOutput(['ls-tree', '-r', '--name-only', 'HEAD'], $prod));
+        self::assertSame("\x89PNG\x00prod", $this->git(['show', 'HEAD:public/logo.png'], $prod)->getOutput());
+        self::assertSame("rapport v2\n", $this->git(['show', 'HEAD:src/Rapport.php'], $prod)->getOutput());
+    }
+
+    public function testLaterIsTheDefaultAndTheNonInteractiveAnswer(): void
+    {
+        $prod = $this->conflictingMerge(['src/Export.php' => "export\n"], ['src/Export.php' => "export corrigé en prod\n"], ['src/Export.php' => null]);
+
+        $silent = $this->audit($prod, [], interactive: false);
+        $enter  = $this->audit($prod, ['']);
+
+        foreach ([$silent, $enter] as $tester) {
+            self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+            self::assertStringContainsString('1 fichier(s) attendent encore un arbitrage', $tester->getDisplay());
+        }
+        self::assertTrue($this->inProgress($prod));
+        self::assertFileExists("{$prod}/src/Export.php");
+    }
+
+    public function testItRunsFromTheUnzippedFolderThroughTargetDir(): void
+    {
+        $prod = $this->conflictingMerge(['partage.txt' => "commun\n"], ['partage.txt' => "prod\n"], ['partage.txt' => "dév\n"]);
+        file_put_contents("{$prod}/partage.txt", "arbitré\n");
+        $source = $this->workspace . '/b';
+        $this->filesystem->mkdir($source);
+        $this->setEnvironmentVariable('MERGIT_TARGET_DIR', $prod);
+
+        $tester = $this->audit($source);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertFalse($this->inProgress($prod));
+    }
+
+    public function testOnceTheMergeIsSettledItOffersTheDependenciesOfTheUnzippedFolder(): void
+    {
+        // La fusion s'était arrêtée sur un conflit ; la livraison change composer.lock, et B a le vendor/ qui va avec.
+        $lock = "{\"packages\": [\"v2\"]}\n";
+        $prod = $this->conflictingMerge(
+            ['partage.txt' => "commun\n", 'composer.lock' => "{\"packages\": [\"v1\"]}\n"],
+            ['partage.txt' => "prod\n"],
+            ['partage.txt' => "dév\n", 'composer.lock' => $lock],
+        );
+        file_put_contents("{$prod}/partage.txt", "arbitré\n");
+        $source = $this->workspace . '/b';
+        $this->initRepository($source);
+        $this->writeFile($source, 'composer.lock', $lock);
+        $this->writeFile($source, 'vendor/autoload.php', "<?php // v2\n");
+        $this->setEnvironmentVariable('MERGIT_TARGET_DIR', $prod);
+
+        $tester = $this->audit($source, ['o']);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertStringContainsString('vendor/ — absent de la prod → copie indispensable', $tester->getDisplay());
+        self::assertSame("<?php // v2\n", file_get_contents("{$prod}/vendor/autoload.php"));
+        self::assertStringContainsString('"vendor"', (string) file_get_contents("{$prod}/.mergit/deps/installed.json"));
+    }
+
+    // -------------------------------------------------------------------------
 
     /**
-     * Monte une source et une prod qui modifient toutes deux la même ligne.
+     * Lance mergit:audit depuis le dossier donné.
      *
-     * @return array{0: string, 1: string, 2: string} dev, prod, relais
+     * @param list<string> $inputs Réponses aux questions, dans l'ordre.
      */
-    private function buildConflictingRepositories(): array
+    private function audit(string $projectDir, array $inputs = [], bool $interactive = true): CommandTester
     {
-        $dev   = $this->workspace . '/dev';
-        $prod  = $this->workspace . '/prod';
-        $relay = $this->workspace . '/relais';
+        $git     = new GitRunner();
+        $command = new GitAuditCommand(
+            $git,
+            new MergitContext($projectDir),
+            new ConflictInspector($git),
+            new ProdMerger($git),
+            new DependencyStore($git),
+            new ProdConsole($git),
+        );
 
-        $this->initRepository($dev);
-        $this->writeFile($dev, 'partage.txt', "version dev\n");
+        $tester = new CommandTester($command);
+        $tester->setInputs($inputs);
+        $tester->execute([], ['interactive' => $interactive]);
 
-        $this->initRepository($prod);
-        $this->writeFile($prod, 'partage.txt', "version prod\n");
-        $this->commitAll($prod, 'Baseline prod');
-
-        return [$dev, $prod, $relay];
+        return $tester;
     }
+
+    private function inProgress(string $dir): bool { return $this->git(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], $dir)->isSuccessful(); }
+
+    /** @param list<string> $args */
+    private function gitOutput(array $args, string $dir): string { return trim($this->git($args, $dir)->getOutput()); }
 }

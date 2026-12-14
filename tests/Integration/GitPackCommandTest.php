@@ -1,0 +1,281 @@
+<?php
+
+/*
+ * Ce fichier fait partie du paquet prod-mergit.
+ *
+ * Copyright (c) 2026 Communauté d'agglomération du Saint-Quentinois
+ *
+ * Licensed under the EUPL
+ *
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+
+declare(strict_types=1);
+
+namespace Clchevrin\ProdMergit\Tests\Integration;
+
+use Clchevrin\ProdMergit\Command\GitPackCommand;
+use Clchevrin\ProdMergit\Service\GitRunner;
+use Clchevrin\ProdMergit\Service\IgnoreChecker;
+use Clchevrin\ProdMergit\Service\MergitSettings;
+use PHPUnit\Framework\Attributes\CoversClass;
+use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Output\OutputInterface;
+use Symfony\Component\Console\Tester\CommandTester;
+
+/**
+ * mergit:pack : exclusions (YAML + options), --no-config, taille maximale, chemins refusés.
+ */
+#[CoversClass(GitPackCommand::class)]
+final class GitPackCommandTest extends GitWorkspaceTestCase
+{
+    private string $project;
+    private string $out;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $this->project = $this->workspace . '/projet';
+        $this->out     = $this->workspace . '/out';
+
+        // Appli type : code versionné ; cache, logs, .env.local et documents déposés ignorés par git.
+        $this->initRepository($this->project);
+        $this->writeFile($this->project, '.gitignore', "/var/\n/.env.local\n/public/uploads/\n/vendor/\n");
+        $this->writeFile($this->project, 'src/App.php', "<?php // appli\n");
+        $this->commitAll($this->project, 'Appli');
+        $this->writeFile($this->project, 'var/cache/prod/container.php', "<?php // cache\n");
+        $this->writeFile($this->project, 'var/log/prod.log', "journal\n");
+        $this->writeFile($this->project, '.env.local', "DATABASE_URL=mysql://dev:secret@localhost/appli\n");
+        $this->writeFile($this->project, 'public/uploads/arrete.pdf', 'pdf');
+        $this->writeFile($this->project, 'vendor/autoload.php', "<?php // vendor\n");
+    }
+
+    public function testExclusionsOfTheConfigurationAndOfTheOptionsAddUp(): void
+    {
+        $tester = $this->pack(['--exclude' => ['public/uploads', 'var/cache']], new MergitSettings(exclude: ['var/cache', '.env.local']));
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertStringContainsString('var/cache, .env.local (configuration) + public/uploads (option)', $tester->getDisplay());
+        $entries = $this->entries();
+        self::assertContains('projet/src/App.php', $entries);
+        self::assertContains('projet/var/log/prod.log', $entries);
+        self::assertContains('projet/vendor/autoload.php', $entries);
+        self::assertContains('projet/.git/HEAD', $entries, 'L’historique part toujours : le garde-fou en a besoin.');
+        self::assertSame([], array_values(preg_grep('#^projet/(var/cache|\.env\.local|public/uploads)#', $entries) ?: []));
+    }
+
+    public function testNoConfigIgnoresTheProjectSettings(): void
+    {
+        $tester = $this->pack(['--no-config' => true, '--exclude' => ['var/log']], new MergitSettings(maxSize: 1, exclude: ['var/cache']));
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertStringContainsString('ignoré (--no-config)', $tester->getDisplay());
+        self::assertStringContainsString('var/log (option)', $tester->getDisplay());
+        self::assertContains('projet/var/cache/prod/container.php', $this->entries());
+        self::assertNotContains('projet/var/log/prod.log', $this->entries());
+    }
+
+    public function testAnArchiveOverTheLimitIsDeletedAndWhatWeighsMostIsListed(): void
+    {
+        // Des octets aléatoires ne se compressent pas : vendor/ pèse ~200 Ko dans le zip.
+        $this->writeFile($this->project, 'vendor/lourd.bin', random_bytes(200 * 1024));
+
+        $tooBig = $this->pack(['--max-size' => '100K'], new MergitSettings(maxSize: 1024 ** 3));
+
+        self::assertSame(Command::FAILURE, $tooBig->getStatusCode(), $tooBig->getDisplay());
+        self::assertStringContainsString('taille maximale : 100.0 Ko (option)', $tooBig->getDisplay());
+        self::assertStringContainsString('au-delà de la limite de 100.0 Ko (option) : elle a été supprimée', self::flat($tooBig));
+        self::assertMatchesRegularExpression('#\* vendor/ — 2\d\d\.\d Ko#', $tooBig->getDisplay(), 'vendor/ en tête de liste.');
+        self::assertSame([], glob($this->out . '/*.zip') ?: [], 'Une archive trop grosse ne sert à rien : elle est supprimée.');
+
+        // Limite levée le temps d'un lancement.
+        $unlimited = $this->pack(['--max-size' => '0'], new MergitSettings(maxSize: 100 * 1024));
+
+        self::assertSame(Command::SUCCESS, $unlimited->getStatusCode(), $unlimited->getDisplay());
+        self::assertCount(1, glob($this->out . '/*.zip') ?: []);
+    }
+
+    public function testTheYamlLimitAppliesWithoutOption(): void
+    {
+        $this->writeFile($this->project, 'vendor/lourd.bin', random_bytes(200 * 1024));
+
+        $tester = $this->pack([], new MergitSettings(maxSize: 100 * 1024));
+
+        self::assertSame(Command::FAILURE, $tester->getStatusCode());
+        self::assertStringContainsString('(configuration)', $tester->getDisplay());
+    }
+
+    public function testOptionsWrittenWithoutValueLeaveTheYamlInCharge(): void
+    {
+        $this->writeFile($this->project, 'vendor/lourd.bin', random_bytes(200 * 1024));
+        $yaml = new MergitSettings(maxSize: 100 * 1024, exclude: ['var/cache']);
+
+        // « --max-size » seul (null) ou vide ('') : la limite du YAML s'applique.
+        foreach ([null, '', ' '] as $value) {
+            $tester = $this->pack(['--max-size' => $value], $yaml);
+            self::assertSame(Command::FAILURE, $tester->getStatusCode(), $tester->getDisplay());
+            self::assertStringContainsString('taille maximale : 100.0 Ko (configuration)', $tester->getDisplay());
+        }
+
+        // « --exclude » seul ou vide : seules les exclusions du YAML comptent.
+        $tester = $this->pack(['--max-size' => '0', '--exclude' => [null, '', ' ']], $yaml);
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertStringContainsString('exclusions : var/cache (configuration)', self::flat($tester));
+        self::assertNotContains('projet/var/cache/prod/container.php', $this->entries());
+    }
+
+    public function testWithoutYamlNorOptionsThereIsNoLimitAndNoExclusion(): void
+    {
+        $tester = $this->pack(['--max-size' => null, '--exclude' => [null]]);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertStringContainsString('taille maximale : aucune', self::flat($tester));
+        self::assertStringContainsString('exclusions : aucune', self::flat($tester));
+        self::assertContains('projet/var/cache/prod/container.php', $this->entries());
+    }
+
+    public function testVerbosityShowsTheGitCommandsLikeTheOtherCommands(): void
+    {
+        $settings = new MergitSettings(exclude: ['var/cache']);
+
+        // Normal : l'étape et son bilan (vendor/ et var/cache/ ignorés), sans les commandes git.
+        $normal = $this->pack([], $settings);
+        self::assertSame(Command::SUCCESS, $normal->getStatusCode(), $normal->getDisplay());
+        self::assertStringContainsString('Contrôle du .gitignore:', $normal->getDisplay());
+        self::assertStringContainsString('2 chemin(s), tous ignorés', $normal->getDisplay());
+        self::assertStringNotContainsString('$ git', $normal->getDisplay());
+        self::assertStringContainsString('Exclus par la configuration ou les options : 1', $normal->getDisplay());
+        self::assertStringNotContainsString('* var/cache', $normal->getDisplay(), 'Le détail des éléments écartés attend -v.');
+
+        // -v : chaque commande git et son dossier (un seul dépôt temporaire), plus le détail des éléments écartés.
+        $verbose = $this->pack([], $settings, OutputInterface::VERBOSITY_VERBOSE);
+        self::assertSame(Command::SUCCESS, $verbose->getStatusCode(), $verbose->getDisplay());
+        self::assertSame(1, substr_count($verbose->getDisplay(), '$ git init'), 'Dépendances et exclusions sont lues par le même dépôt temporaire.');
+        self::assertSame(2, substr_count($verbose->getDisplay(), 'check-ignore'));
+        self::assertStringContainsString('* var/cache', $verbose->getDisplay());
+        self::assertStringNotContainsString('vendor/ : ignoré', $verbose->getDisplay(), 'Le sort de chaque chemin attend -vv.');
+
+        // -vv : en plus, ce que le .gitignore fait de chaque chemin.
+        $veryVerbose = $this->pack([], $settings, OutputInterface::VERBOSITY_VERY_VERBOSE);
+        self::assertSame(Command::SUCCESS, $veryVerbose->getStatusCode(), $veryVerbose->getDisplay());
+        self::assertStringContainsString('vendor/ : ignoré', $veryVerbose->getDisplay());
+        self::assertStringContainsString('var/cache/ : ignoré', $veryVerbose->getDisplay());
+
+        // -q : rien ne s'affiche, mais l'archive est faite.
+        $quiet = $this->pack([], $settings, OutputInterface::VERBOSITY_QUIET);
+        self::assertSame(Command::SUCCESS, $quiet->getStatusCode());
+        self::assertSame('', trim($quiet->getDisplay()));
+    }
+
+    public function testQuietStillShowsWhyTheArchiveFailed(): void
+    {
+        $this->writeFile($this->project, 'vendor/lourd.bin', random_bytes(200 * 1024));
+
+        $tester = $this->pack([], new MergitSettings(maxSize: 100 * 1024), OutputInterface::VERBOSITY_QUIET);
+
+        self::assertSame(Command::FAILURE, $tester->getStatusCode());
+        self::assertStringContainsString('au-delà de la limite de 100.0 Ko', self::flat($tester), 'Sans ce message, -q échouerait sans un mot.');
+        self::assertStringNotContainsString('Réglages', $tester->getDisplay(), 'Hors erreur, -q reste muet.');
+    }
+
+    public function testVeryVerboseListsEverythingThatWasLeftOut(): void
+    {
+        // 25 fichiers exclus, tous sous var/ (ignoré) : -v en montre 20, -vv tous.
+        $exclude = [];
+        for ($i = 1; $i <= 25; ++$i) {
+            $this->writeFile($this->project, "var/tmp/f{$i}.txt", "{$i}\n");
+            $exclude[] = "var/tmp/f{$i}.txt";
+        }
+        $settings = new MergitSettings(exclude: $exclude);
+
+        $verbose = $this->pack([], $settings, OutputInterface::VERBOSITY_VERBOSE);
+        self::assertSame(Command::SUCCESS, $verbose->getStatusCode(), $verbose->getDisplay());
+        self::assertStringContainsString('… et 5 autre(s) (-vv pour tout voir)', $verbose->getDisplay());
+
+        $veryVerbose = $this->pack([], $settings, OutputInterface::VERBOSITY_VERY_VERBOSE);
+        self::assertStringNotContainsString('autre(s)', $veryVerbose->getDisplay());
+        self::assertStringContainsString('* var/tmp/f25.txt', $veryVerbose->getDisplay());
+    }
+
+    public function testProtectedPathsAndVersionedFilesCannotBeExcluded(): void
+    {
+        $protected = $this->pack(['--exclude' => ['vendor']]);
+        self::assertSame(Command::FAILURE, $protected->getStatusCode());
+        self::assertStringContainsString('recouvre vendor/', self::flat($protected));
+
+        // src/ n'est pas ignoré : absent de l'archive, il serait proposé à la suppression en prod.
+        $delivered = $this->pack([], new MergitSettings(exclude: ['src', '.idea']));
+        self::assertSame(Command::FAILURE, $delivered->getStatusCode());
+        self::assertStringContainsString('Non ignoré par le .gitignore, donc livré : src/.', self::flat($delivered), '.idea n’existe pas : rien à vérifier.');
+
+        self::assertDirectoryDoesNotExist($this->out, 'Rien ne doit être écrit avant les contrôles.');
+    }
+
+    public function testADependencyLetThroughByTheGitignoreIsRefused(): void
+    {
+        file_put_contents($this->project . '/.gitignore', "/var/\n/.env.local\n");
+
+        $tester = $this->pack([]);
+
+        self::assertSame(Command::FAILURE, $tester->getStatusCode());
+        self::assertStringContainsString("n'ignore pas vendor/", self::flat($tester));
+        self::assertDirectoryDoesNotExist($this->out);
+    }
+
+    public function testAProjectWithoutGitIsPackedAndItsExclusionsChecked(): void
+    {
+        // Même appli, sans dépôt git : le .gitignore reste la référence, et rien n'est écrit dans le projet.
+        $this->project = $this->workspace . '/sans-git/projet';
+        $this->writeFile($this->project, '.gitignore', "/var/\n/vendor/\n");
+        $this->writeFile($this->project, 'src/App.php', "<?php // appli\n");
+        $this->writeFile($this->project, 'var/cache/prod/container.php', "<?php // cache\n");
+        $this->writeFile($this->project, 'vendor/autoload.php', "<?php // vendor\n");
+
+        $refused = $this->pack(['--exclude' => ['src']]);
+        self::assertSame(Command::FAILURE, $refused->getStatusCode());
+        self::assertStringContainsString('donc livré : src/', self::flat($refused));
+
+        $packed = $this->pack(['--exclude' => ['var/cache']]);
+        self::assertSame(Command::SUCCESS, $packed->getStatusCode(), $packed->getDisplay());
+        self::assertDirectoryDoesNotExist($this->project . '/.git');
+        self::assertNotContains('projet/var/cache/prod/container.php', $this->entries());
+    }
+
+    // -------------------------------------------------------------------------
+
+    /**
+     * Lance mergit:pack vers le dossier de sortie.
+     *
+     * @param array<string, mixed> $options
+     * @param OutputInterface::VERBOSITY_* $verbosity
+     */
+    private function pack(array $options, MergitSettings $settings = new MergitSettings(), int $verbosity = OutputInterface::VERBOSITY_NORMAL): CommandTester
+    {
+        $runner = new GitRunner();
+        $tester = new CommandTester(new GitPackCommand($this->project, $runner, new IgnoreChecker($runner), $settings));
+        $tester->execute(['destination' => $this->out, ...$options], ['verbosity' => $verbosity]);
+
+        return $tester;
+    }
+
+    /** @return string Sortie sur une ligne : les blocs d'erreur de SymfonyStyle coupent leurs messages à la largeur du terminal. */
+    private static function flat(CommandTester $tester): string { return (string) preg_replace('/\s+/', ' ', $tester->getDisplay()); }
+
+    /** @return list<string> Entrées de l'unique archive du dossier de sortie, séparateurs « / ». */
+    private function entries(): array
+    {
+        $archives = glob($this->out . '/*.zip') ?: [];
+        self::assertCount(1, $archives);
+
+        $zip = new \ZipArchive();
+        self::assertTrue($zip->open($archives[0]));
+        $entries = [];
+        for ($i = 0; $i < $zip->numFiles; ++$i) {
+            $entries[] = str_replace('\\', '/', (string) $zip->getNameIndex($i));
+        }
+        $zip->close();
+
+        return $entries;
+    }
+}

@@ -14,6 +14,7 @@ declare(strict_types=1);
 
 namespace Clchevrin\ProdMergit\Tests\Integration;
 
+use Clchevrin\ProdMergit\Service\ProdMerger;
 use Clchevrin\ProdMergit\Tests\Fixture\ManagesEnvironment;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Console\Command\Command;
@@ -49,8 +50,8 @@ abstract class GitWorkspaceTestCase extends TestCase
         );
         $this->filesystem->mkdir($this->workspace);
 
-        $this->setEnvironmentVariable('HOST_REMOTE_DIR', null);
-        $this->setEnvironmentVariable('HOST_TARGET_DIR', null);
+        $this->setEnvironmentVariable('MERGIT_RELAY_DIR', null);
+        $this->setEnvironmentVariable('MERGIT_TARGET_DIR', null);
     }
 
     protected function tearDown(): void
@@ -101,6 +102,46 @@ abstract class GitWorkspaceTestCase extends TestCase
     }
 
     /**
+     * Monte une prod (« main ») et une livraison (« livraison ») depuis une base commune, puis lance la fusion sans commit.
+     *
+     * @param array<string, string>      $base Fichiers de la base commune.
+     * @param array<string, string|null> $prod Changements côté prod (null = suppression).
+     * @param array<string, string|null> $dev  Changements côté livraison (null = suppression).
+     *
+     * @return string Dossier de la prod, fusion en cours.
+     */
+    protected function conflictingMerge(array $base, array $prod, array $dev, string $name = 'prod'): string
+    {
+        $dir = $this->workspace . '/' . $name;
+        $this->initRepository($dir);
+        $this->commitChanges($dir, $base, 'Base commune');
+        $this->git(['checkout', '--quiet', '-b', 'livraison'], $dir);
+        $this->commitChanges($dir, $dev, 'Livraison');
+        $this->git(['checkout', '--quiet', 'main'], $dir);
+        $this->commitChanges($dir, $prod, 'Correctif prod');
+        $this->git(['merge', '--no-commit', '--no-ff', 'livraison'], $dir);
+        $this->markAsProd($dir);
+
+        return $dir;
+    }
+
+    /** Marque un dépôt comme prod déployée par mergit, comme le font l'installation, la Baseline et la fusion. */
+    protected function markAsProd(string $dir): void { $this->git(['config', '--local', ProdMerger::PROD_MARK, 'true'], $dir); }
+
+    /**
+     * Écrit ou supprime des fichiers, puis commite le tout.
+     *
+     * @param array<string, string|null> $changes Contenu par chemin, null pour supprimer.
+     */
+    protected function commitChanges(string $dir, array $changes, string $message): void
+    {
+        foreach ($changes as $path => $contents) {
+            null === $contents ? $this->filesystem->remove("{$dir}/{$path}") : $this->writeFile($dir, $path, $contents);
+        }
+        $this->commitAll($dir, $message);
+    }
+
+    /**
      * Exécute une commande git et échoue le test si elle ne réussit pas.
      *
      * @param list<string> $args
@@ -147,6 +188,7 @@ abstract class GitWorkspaceTestCase extends TestCase
         );
 
         foreach ($iterator as $item) {
+            \assert($item instanceof \SplFileInfo);
             @chmod($item->getPathname(), 0o777);
         }
     }

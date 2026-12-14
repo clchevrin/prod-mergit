@@ -1,0 +1,510 @@
+<?php
+
+/*
+ * Ce fichier fait partie du paquet prod-mergit.
+ *
+ * Copyright (c) 2026 Communauté d'agglomération du Saint-Quentinois
+ *
+ * Licensed under the EUPL
+ *
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+
+declare(strict_types=1);
+
+namespace Clchevrin\ProdMergit\Tests\Integration;
+
+use Clchevrin\ProdMergit\Command\GitAuditCommand;
+use Clchevrin\ProdMergit\Command\GitMergeCommand;
+use Clchevrin\ProdMergit\Service\ConflictInspector;
+use Clchevrin\ProdMergit\Service\DeliveryBuilder;
+use Clchevrin\ProdMergit\Service\DependencyStore;
+use Clchevrin\ProdMergit\Service\GitRunner;
+use Clchevrin\ProdMergit\Service\IgnoreChecker;
+use Clchevrin\ProdMergit\Service\MergeSimulator;
+use Clchevrin\ProdMergit\Service\MergitContext;
+use Clchevrin\ProdMergit\Service\MergitSettings;
+use Clchevrin\ProdMergit\Service\ProdConsole;
+use Clchevrin\ProdMergit\Service\ProdMerger;
+use Clchevrin\ProdMergit\Service\SnapshotWriter;
+use PHPUnit\Framework\Attributes\CoversClass;
+use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Tester\CommandTester;
+
+/**
+ * mergit:merge lancé depuis B : contrôles, simulation, puis fusion après confirmation, et abandon.
+ *
+ * Reprend les scénarios de l'ancien DeploymentFlowTest : code de dév qui arrive en prod, fichiers propres
+ * à la prod jamais touchés, Delta prod, suppressions refusées ou acceptées, double fusion.
+ */
+#[CoversClass(GitMergeCommand::class)]
+final class GitMergeCommandTest extends GitWorkspaceTestCase
+{
+    private string $source;
+    private string $relay;
+    private string $prod;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $this->source = $this->workspace . '/b';
+        $this->relay  = $this->workspace . '/relais';
+        $this->prod   = $this->workspace . '/prod';
+
+        $this->initRepository($this->source);
+        $this->writeFile($this->source, 'src/App.php', "v1\n");
+        $this->writeFile($this->source, 'src/Obsolete.php', "obsolète\n");
+        $this->commitAll($this->source, 'v1 en dév');
+
+        $this->setEnvironmentVariable('MERGIT_RELAY_DIR', $this->relay);
+        $this->setEnvironmentVariable('MERGIT_TARGET_DIR', $this->prod);
+    }
+
+    // -------------------------------------------------------------------------
+    //  Contrôles
+    // -------------------------------------------------------------------------
+
+    public function testItRequiresTheRelayPath(): void
+    {
+        $this->setEnvironmentVariable('MERGIT_RELAY_DIR', null);
+
+        $tester = $this->merge();
+
+        self::assertSame(Command::FAILURE, $tester->getStatusCode());
+        self::assertStringContainsString('MERGIT_RELAY_DIR', $tester->getDisplay());
+    }
+
+    public function testItRefusesToDeliverIntoTheFolderItRunsFrom(): void
+    {
+        // Sans MERGIT_TARGET_DIR, la cible serait B lui-même : la commande se lance depuis B, pas depuis la prod.
+        $this->setEnvironmentVariable('MERGIT_TARGET_DIR', null);
+
+        $tester = $this->merge();
+
+        self::assertSame(Command::FAILURE, $tester->getStatusCode());
+        self::assertStringContainsString('MERGIT_TARGET_DIR', $tester->getDisplay());
+    }
+
+    public function testDryRunAndAbortDoNotMix(): void
+    {
+        self::assertSame(Command::FAILURE, $this->merge(['--dry-run' => true, '--abort' => true])->getStatusCode());
+    }
+
+    public function testItStopsWhenAMergeIsAlreadyInProgressInProd(): void
+    {
+        $this->initRepository($this->prod);
+        $this->writeFile($this->prod, 'a.txt', "base\n");
+        $this->commitAll($this->prod, 'Base');
+        $this->git(['checkout', '--quiet', '-b', 'livraison'], $this->prod);
+        $this->writeFile($this->prod, 'a.txt', "dév\n");
+        $this->commitAll($this->prod, 'Livraison');
+        $this->git(['checkout', '--quiet', 'main'], $this->prod);
+        $this->writeFile($this->prod, 'a.txt', "prod\n");
+        $this->commitAll($this->prod, 'Correctif prod');
+        $this->git(['merge', '--no-commit', '--no-ff', 'livraison'], $this->prod);
+
+        $tester = $this->merge();
+
+        self::assertSame(Command::FAILURE, $tester->getStatusCode());
+        self::assertStringContainsString('déjà en cours', $tester->getDisplay());
+        self::assertStringContainsString('mergit:merge --abort', $tester->getDisplay());
+        self::assertDirectoryDoesNotExist($this->relay, 'Rien ne doit être préparé avant les contrôles.');
+    }
+
+    public function testADependencyLetThroughByTheGitignoreStopsBeforeAnythingIsSent(): void
+    {
+        // B sans .gitignore : vendor/ partirait dans le relais.
+        $this->writeFile($this->source, 'vendor/autoload.php', "<?php\n");
+
+        $tester = $this->merge();
+
+        self::assertSame(Command::FAILURE, $tester->getStatusCode());
+        self::assertStringContainsString("n'ignore pas vendor/", (string) preg_replace('/\s+/', ' ', $tester->getDisplay()));
+        self::assertDirectoryDoesNotExist($this->relay);
+    }
+
+    public function testAStaleArchiveStopsBeforeAnythingIsSent(): void
+    {
+        $this->writeFile($this->source, 'src/Export.php', "export\n");
+        $this->commitAll($this->source, 'v2 en dév');
+        $this->promoteAndCloneProd();
+        $this->git(['checkout', '--quiet', '-b', 'autre-poste', 'HEAD~1'], $this->source);
+
+        $tester = $this->merge();
+
+        self::assertSame(Command::FAILURE, $tester->getStatusCode());
+        self::assertStringContainsString('ne contient pas la livraison', $tester->getDisplay());
+        self::assertSame('', $this->gitOutput(['for-each-ref', 'refs/mergit'], $this->relay));
+    }
+
+    // -------------------------------------------------------------------------
+    //  Simulation
+    // -------------------------------------------------------------------------
+
+    public function testADryRunReportsWhatWouldChangeAndLeavesEverythingInPlace(): void
+    {
+        // Premier passage sur une appli en service : des fichiers, pas de dépôt.
+        $this->writeFile($this->prod, 'src/App.php', "v0 prod\n");
+        $this->writeFile($this->prod, 'uploads/photo.jpg', 'jpg');
+        $head = $this->gitOutput(['rev-parse', 'HEAD'], $this->source);
+
+        $tester  = $this->merge();
+        $display = $tester->getDisplay();
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $display);
+        self::assertStringContainsString('prod en service, sans historique git — 2 fichier(s)', $display);
+        self::assertStringContainsString('src/Obsolete.php', $display);
+        self::assertStringContainsString('Conflits prévus', $display);
+        self::assertStringContainsString('src/App.php — 1 bloc(s) à arbitrer', $display);
+        self::assertStringContainsString('Simulation terminée', $display);
+
+        self::assertSame("v0 prod\n", file_get_contents($this->prod . '/src/App.php'));
+        self::assertSame($head, $this->gitOutput(['rev-parse', 'HEAD'], $this->source));
+        self::assertSame('', $this->gitOutput(['for-each-ref'], $this->relay), 'Ni main ni référence temporaire ne doivent rester sur le relais.');
+    }
+
+    public function testOnAProdInServiceDeletionsAreAnnouncedAsSubjectToConfirmation(): void
+    {
+        $this->promoteAndCloneProd();
+        $this->filesystem->remove($this->source . '/src/Obsolete.php');
+        $this->commitAll($this->source, 'v2 en dév');
+
+        $tester  = $this->merge();
+        $display = $tester->getDisplay();
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $display);
+        self::assertStringContainsString('prod en service — 2 fichier(s) suivis, dernier commit « Livraison', $display);
+        self::assertStringContainsString('Suppressions', $display);
+        self::assertStringContainsString('confirmez', $display);
+        self::assertFileExists($this->prod . '/src/Obsolete.php');
+    }
+
+    // -------------------------------------------------------------------------
+    //  Fusion
+    // -------------------------------------------------------------------------
+
+    public function testAfterConfirmationTheDeliveryReachesProd(): void
+    {
+        // Un document déposé en prod, jamais commité : il doit survivre, et entrer dans le Delta prod.
+        $this->promoteAndCloneProd();
+        $this->writeFile($this->prod, 'uploads/photo.jpg', 'jpg');
+        $this->writeFile($this->source, 'src/App.php', "v2\n");
+        $this->writeFile($this->source, 'src/Export.php', "export\n");
+        $this->commitAll($this->source, 'v2 en dév');
+        $sourceHead = $this->gitOutput(['rev-parse', 'HEAD'], $this->source);
+
+        $tester  = $this->merge(['--message' => 'correctif facture'], ['o']);
+        $display = $tester->getDisplay();
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $display);
+        self::assertStringContainsString('Prod à jour', $display);
+        self::assertSame("v2\n", self::text($this->prod . '/src/App.php'));
+        self::assertFileExists($this->prod . '/src/Export.php');
+        self::assertFileExists($this->prod . '/uploads/photo.jpg');
+
+        self::assertMatchesRegularExpression('/^Déploiement .+ — correctif facture$/u', $this->gitOutput(['log', '-1', '--format=%s'], $this->prod));
+        self::assertStringStartsWith('Delta prod ', $this->gitOutput(['log', '-1', '--format=%s', 'HEAD^1'], $this->prod));
+        self::assertSame($sourceHead, $this->trailer('Source-HEAD'));
+        self::assertSame($this->gitOutput(['rev-parse', 'refs/heads/main'], $this->relay), $this->trailer('Livraison'));
+        self::assertSame($this->gitOutput(['rev-parse', 'HEAD^2'], $this->prod), $this->trailer('Livraison'));
+        self::assertSame('', $this->gitOutput(['for-each-ref', 'refs/mergit'], $this->relay));
+
+        // Deuxième passage sans rien de nouveau : aucune question, la prod est à jour.
+        $again = $this->merge([]);
+
+        self::assertSame(Command::SUCCESS, $again->getStatusCode(), $again->getDisplay());
+        self::assertStringContainsString("déjà à l'état de cette livraison", $again->getDisplay());
+    }
+
+    public function testRefusedDeletionsStayInProd(): void
+    {
+        $this->promoteAndCloneProd();
+        $this->filesystem->remove($this->source . '/src/Obsolete.php');
+        $this->commitAll($this->source, 'v2 en dév');
+
+        $tester = $this->merge([], ['o', 'n']);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertStringContainsString('1 fichier(s) conservé(s) en prod', $tester->getDisplay());
+        self::assertFileExists($this->prod . '/src/Obsolete.php');
+        self::assertStringContainsString('src/Obsolete.php', $this->gitOutput(['ls-tree', '-r', '--name-only', 'HEAD'], $this->prod));
+    }
+
+    public function testAcceptedDeletionsReachProd(): void
+    {
+        $this->promoteAndCloneProd();
+        $this->filesystem->remove($this->source . '/src/Obsolete.php');
+        $this->commitAll($this->source, 'v2 en dév');
+
+        $tester = $this->merge([], ['o', 'o']);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertFileDoesNotExist($this->prod . '/src/Obsolete.php');
+        self::assertStringNotContainsString('src/Obsolete.php', $this->gitOutput(['ls-tree', '-r', '--name-only', 'HEAD'], $this->prod));
+    }
+
+    public function testWithoutAYesNothingIsApplied(): void
+    {
+        $this->promoteAndCloneProd();
+        $this->writeFile($this->source, 'src/App.php', "v2\n");
+        $this->commitAll($this->source, 'v2 en dév');
+        $prodHead  = $this->gitOutput(['rev-parse', 'HEAD'], $this->prod);
+        $relayMain = $this->gitOutput(['rev-parse', 'refs/heads/main'], $this->relay);
+
+        // Mode non interactif (-n) : la réponse vaut « non ». Puis réponse « n » explicite.
+        $silent = $this->merge([], [], interactive: false);
+        $no     = $this->merge([], ['n']);
+
+        foreach ([$silent, $no] as $tester) {
+            self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+            self::assertStringContainsString('Fusion non lancée', $tester->getDisplay());
+        }
+        self::assertSame($prodHead, $this->gitOutput(['rev-parse', 'HEAD'], $this->prod));
+        self::assertSame("v1\n", self::text($this->prod . '/src/App.php'));
+        self::assertSame($relayMain, $this->gitOutput(['rev-parse', 'refs/heads/main'], $this->relay), 'main ne doit pas avancer sans confirmation.');
+        self::assertSame('', $this->gitOutput(['for-each-ref', 'refs/mergit'], $this->relay));
+    }
+
+    public function testANewProdIsAnnouncedAsSuchThenCreatedAfterConfirmation(): void
+    {
+        // MERGIT_TARGET_DIR désigne un dossier qui n'existe pas : le rapport le dit avant la question.
+        $tester  = $this->merge([], ['o']);
+        $display = $tester->getDisplay();
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $display);
+        self::assertStringContainsString("nouvelle prod — le dossier n'existe pas", $display);
+        self::assertStringContainsString('Nouvelle prod installée', $display);
+        self::assertSame("v1\n", self::text($this->prod . '/src/App.php'));
+        self::assertSame($this->gitOutput(['rev-parse', 'refs/heads/main'], $this->relay), $this->gitOutput(['rev-parse', 'HEAD'], $this->prod));
+        self::assertSame($this->relay, $this->gitOutput(['remote', 'get-url', 'relais'], $this->prod));
+    }
+
+    public function testAProdInServiceWithoutHistoryWaitsForTheAuditOrCanBeAbandoned(): void
+    {
+        // Premier passage sur une appli en service : App.php diffère, la fusion s'arrête sur un conflit.
+        $this->writeFile($this->prod, 'src/App.php', "v0 prod\n");
+        $this->writeFile($this->prod, 'uploads/photo.jpg', 'jpg');
+
+        $tester  = $this->merge([], ['o']);
+        $display = $tester->getDisplay();
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $display);
+        self::assertStringContainsString("{$this->prod}/src/App.php:1 — 1 bloc(s) à arbitrer", $display);
+        self::assertStringContainsString('mergit:audit', $display);
+        self::assertSame('Baseline prod', $this->gitOutput(['log', '-1', '--format=%s'], $this->prod));
+        self::assertTrue($this->git(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], $this->prod)->isSuccessful());
+        self::assertStringStartsWith('Déploiement ', (string) file_get_contents($this->prod . '/.git/MERGE_MSG'));
+
+        // Abandon : refusé une fois, puis confirmé.
+        $kept = $this->merge(['--abort' => true], ['n']);
+        self::assertStringContainsString("Rien n'a été abandonné", $kept->getDisplay());
+        self::assertTrue($this->git(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], $this->prod)->isSuccessful());
+
+        $abort = $this->merge(['--abort' => true], ['o']);
+
+        self::assertSame(Command::SUCCESS, $abort->getStatusCode(), $abort->getDisplay());
+        self::assertFalse($this->git(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], $this->prod)->isSuccessful());
+        self::assertSame("v0 prod\n", self::text($this->prod . '/src/App.php'));
+        self::assertSame('Baseline prod', $this->gitOutput(['log', '-1', '--format=%s'], $this->prod), 'La photo de la prod reste.');
+        self::assertStringContainsString('Aucune fusion en cours', $this->merge(['--abort' => true])->getDisplay());
+    }
+
+    // -------------------------------------------------------------------------
+    //  Dépendances, assets, cache
+    // -------------------------------------------------------------------------
+
+    public function testDependenciesAssetsAndCacheFollowTheMerge(): void
+    {
+        // Appli Symfony type : composer.lock versionné, vendor/ ignoré mais présent dans l'archive, AssetMapper.
+        // Le bin/console factice note ce qu'on lui demande dans var/console.log.
+        $this->writeFile($this->source, '.gitignore', "/vendor/\n/var/\n/assets/vendor/\n");
+        $this->writeFile($this->source, 'composer.lock', "{\"packages\": [\"v1\"]}\n");
+        $this->writeFile($this->source, 'importmap.php', "<?php return [];\n");
+        $this->writeFile($this->source, 'bin/console', self::fakeConsole());
+        $this->writeFile($this->source, 'vendor/autoload.php', "<?php // v1\n");
+        $this->commitAll($this->source, 'Appli v1');
+
+        // Nouvelle prod : clone, puis vendor/ (indispensable), assets et cache.
+        $install = $this->merge([], ['o', 'o', 'o', 'o']);
+
+        self::assertSame(Command::SUCCESS, $install->getStatusCode(), $install->getDisplay());
+        self::assertStringContainsString('vendor/ — absent de la prod → copie indispensable', $install->getDisplay());
+        self::assertSame("<?php // v1\n", file_get_contents($this->prod . '/vendor/autoload.php'));
+        self::assertCount(1, glob($this->prod . '/.mergit/deps/vendor-*.zip') ?: []);
+        self::assertSame("asset-map:compile --no-interaction\ncache:clear --no-interaction\n", self::text($this->prod . '/var/console.log'));
+        self::assertSame('', $this->gitOutput(['status', '--porcelain'], $this->prod), '.mergit/ exclu, vendor/ et var/ ignorés.');
+
+        // Livraison suivante : composer.lock et vendor/ changent ; assets et cache déclinés.
+        $this->writeFile($this->source, 'composer.lock', "{\"packages\": [\"v2\"]}\n");
+        $this->writeFile($this->source, 'vendor/autoload.php', "<?php // v2\n");
+        $this->writeFile($this->source, 'src/App.php', "v2\n");
+        $this->commitAll($this->source, 'Appli v2');
+
+        $update = $this->merge([], ['o', 'o', 'n', 'n']);
+
+        self::assertSame(Command::SUCCESS, $update->getStatusCode(), $update->getDisplay());
+        self::assertStringContainsString('vendor/ — composer.lock modifié → copie recommandée', $update->getDisplay());
+        self::assertSame("<?php // v2\n", file_get_contents($this->prod . '/vendor/autoload.php'));
+        self::assertCount(2, glob($this->prod . '/.mergit/deps/vendor-*.zip') ?: [], 'Une archive par version de composer.lock.');
+
+        // Rien de nouveau : la prod est à jour, aucune question n'est posée.
+        $again = $this->merge([]);
+
+        self::assertSame(Command::SUCCESS, $again->getStatusCode(), $again->getDisplay());
+        self::assertStringContainsString('vendor/ : à jour', $again->getDisplay());
+    }
+
+    public function testAfterAConflictTheAuditLaunchedFromProdFindsTheDependenciesAndRunsPostDeploy(): void
+    {
+        // Prod installée en v1, avec son vendor/.
+        $this->appWithVendor('v1');
+        $install = $this->merge([], ['o', 'o', 'n']);
+        self::assertSame(Command::SUCCESS, $install->getStatusCode(), $install->getDisplay());
+
+        // Correctif fait sur le serveur, puis livraison v2 qui touche le même fichier et change composer.lock.
+        $this->writeFile($this->prod, 'src/App.php', "v1 corrigé en prod\n");
+        $this->writeFile($this->source, 'src/App.php', "v2\n");
+        $this->appWithVendor('v2');
+
+        $merge = $this->merge([], ['o']);
+
+        self::assertSame(Command::SUCCESS, $merge->getStatusCode(), $merge->getDisplay());
+        self::assertStringContainsString('vendor/ archivé(s) dans .mergit/deps — rien de remplacé en prod', $merge->getDisplay());
+        self::assertStringContainsString('Si « php bin/console » ne démarre plus dans la prod', $merge->getDisplay());
+        self::assertSame("<?php // v1\n", file_get_contents($this->prod . '/vendor/autoload.php'), 'Rien n’est remplacé avant la fin de la fusion.');
+
+        // Arbitrage dans la prod, puis audit lancé depuis la prod elle-même : elle ne sait pas où est B.
+        file_put_contents($this->prod . '/src/App.php', "v2 arbitré\n");
+        $this->setEnvironmentVariable('MERGIT_TARGET_DIR', null);
+        $this->setEnvironmentVariable('MERGIT_RELAY_DIR', null);
+
+        $audit = $this->audit($this->prod, ['o', 'n', 'o', 'o'], new MergitSettings(postDeploy: ['app:reindex', 'app:notify --force']));
+
+        self::assertSame(Command::SUCCESS, $audit->getStatusCode(), $audit->getDisplay());
+        self::assertStringContainsString('vendor/ — composer.lock modifié → copie recommandée', $audit->getDisplay());
+        self::assertSame("<?php // v2\n", file_get_contents($this->prod . '/vendor/autoload.php'));
+        self::assertSame("app:reindex --no-interaction\napp:notify --force --no-interaction\n", self::text($this->prod . '/var/console.log'));
+    }
+
+    public function testAFailingPostDeployCommandStopsTheNextOnes(): void
+    {
+        $this->appWithVendor('v1');
+
+        $tester = $this->merge([], ['o', 'o', 'n', 'o'], settings: new MergitSettings(postDeploy: ['app:fail', 'app:next']));
+
+        self::assertSame(Command::FAILURE, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertStringContainsString('« php bin/console app:fail » a échoué dans la prod', (string) preg_replace('/\s+/', ' ', $tester->getDisplay()));
+        self::assertStringContainsString('non proposées après cet échec : app:next', (string) preg_replace('/\s+/', ' ', $tester->getDisplay()));
+        self::assertSame("app:fail --no-interaction\n", self::text($this->prod . '/var/console.log'));
+    }
+
+    // -------------------------------------------------------------------------
+
+    /**
+     * Appli Symfony type dans B : composer.lock versionné, vendor/ et var/ ignorés, bin/console factice.
+     *
+     * @param string $version Version écrite dans composer.lock et vendor/autoload.php.
+     */
+    private function appWithVendor(string $version): void
+    {
+        $this->writeFile($this->source, '.gitignore', "/vendor/\n/var/\n");
+        $this->writeFile($this->source, 'composer.lock', "{\"packages\": [\"{$version}\"]}\n");
+        $this->writeFile($this->source, 'bin/console', self::fakeConsole());
+        $this->writeFile($this->source, 'vendor/autoload.php', "<?php // {$version}\n");
+        $this->commitAll($this->source, "Appli {$version}");
+    }
+
+    /** @return string bin/console factice : note ses arguments dans var/console.log ; « app:fail » échoue. */
+    private static function fakeConsole(): string
+    {
+        return "<?php\n"
+            . "@mkdir(__DIR__ . '/../var');\n"
+            . "file_put_contents(__DIR__ . '/../var/console.log', implode(' ', array_slice(\$argv, 1)) . \"\\n\", FILE_APPEND);\n"
+            . "if ('app:fail' === (\$argv[1] ?? '')) { fwrite(STDERR, \"échec voulu\\n\"); exit(1); }\n";
+    }
+
+    /**
+     * Lance mergit:audit depuis le dossier donné.
+     *
+     * @param list<string> $inputs Réponses aux questions, dans l'ordre.
+     */
+    private function audit(string $projectDir, array $inputs, MergitSettings $settings): CommandTester
+    {
+        $git     = new GitRunner();
+        $command = new GitAuditCommand(
+            $git,
+            new MergitContext($projectDir),
+            new ConflictInspector($git),
+            new ProdMerger($git),
+            new DependencyStore($git, $settings),
+            new ProdConsole($git),
+            $settings,
+        );
+
+        $tester = new CommandTester($command);
+        $tester->setInputs($inputs);
+        $tester->execute([], ['interactive' => true]);
+
+        return $tester;
+    }
+
+    /**
+     * Lance mergit:merge depuis B.
+     *
+     * @param array<string, mixed> $options Options de la commande (par défaut : --dry-run).
+     * @param list<string> $inputs Réponses aux questions, dans l'ordre.
+     * @param MergitSettings $settings Réglages du projet (post_deploy, keep).
+     */
+    private function merge(
+        array $options = ['--dry-run' => true],
+        array $inputs = [],
+        bool $interactive = true,
+        MergitSettings $settings = new MergitSettings(),
+    ): CommandTester {
+        $git       = new GitRunner();
+        $snapshot  = new SnapshotWriter($git);
+        $inspector = new ConflictInspector($git);
+        $command   = new GitMergeCommand(
+            $git,
+            new MergitContext($this->source),
+            new DeliveryBuilder($git, $snapshot),
+            new MergeSimulator($git, $snapshot, $inspector),
+            $inspector,
+            new ProdMerger($git),
+            new DependencyStore($git, $settings),
+            new ProdConsole($git),
+            new IgnoreChecker($git),
+            $settings,
+        );
+
+        $tester = new CommandTester($command);
+        $tester->setInputs($inputs);
+        $tester->execute($options, ['interactive' => $interactive]);
+
+        return $tester;
+    }
+
+    /** Livre B sur main du relais puis crée la prod par clone, comme après une première installation. */
+    private function promoteAndCloneProd(): void
+    {
+        $git     = new GitRunner();
+        $builder = new DeliveryBuilder($git, new SnapshotWriter($git));
+        $builder->prepareRelay($this->relay);
+        $delivery = $builder->build($this->source, $builder->fetchRelayTip($this->source, 'demo', $this->relay), null);
+
+        $this->git(['push', '--quiet', $this->relay, "{$delivery->sha}:refs/heads/main"], $this->source);
+        $this->git(['clone', '--quiet', $this->relay, $this->prod], $this->workspace);
+        $this->git(['config', 'user.name', 'prod-mergit tests'], $this->prod);
+        $this->git(['config', 'user.email', 'tests@example.invalid'], $this->prod);
+    }
+
+    /** @return string Valeur d'un trailer du dernier commit de la prod. */
+    private function trailer(string $key): string { return $this->gitOutput(['show', '--no-patch', "--format=%(trailers:key={$key},valueonly)", 'HEAD'], $this->prod); }
+
+    /** Contenu d'un fichier, fins de ligne ramenées à « \n » (git peut les convertir à l'extraction sous Windows). */
+    private static function text(string $path): string { return str_replace("\r\n", "\n", (string) file_get_contents($path)); }
+
+    /** @param list<string> $args */
+    private function gitOutput(array $args, string $dir): string { return trim($this->git($args, $dir)->getOutput()); }
+}

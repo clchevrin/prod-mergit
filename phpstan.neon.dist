@@ -1,0 +1,9 @@
+# Analyse statique du paquet (versionnée) : composer analyse
+# Un phpstan.neon local (ignoré par git) peut surcharger ce fichier :
+#   includes:
+#       - phpstan.neon.dist
+parameters:
+    level: max
+    paths:
+        - src
+        - tests

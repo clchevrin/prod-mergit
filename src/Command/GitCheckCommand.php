@@ -17,217 +17,295 @@ declare(strict_types=1);
 
 namespace Clchevrin\ProdMergit\Command;
 
+use Clchevrin\ProdMergit\Exception\DeploymentException;
+use Clchevrin\ProdMergit\Exception\GitUnavailableException;
+use Clchevrin\ProdMergit\Model\Dependency;
+use Clchevrin\ProdMergit\Model\SourceCheck;
+use Clchevrin\ProdMergit\Service\DeliveryBuilder;
+use Clchevrin\ProdMergit\Service\DependencyStore;
+use Clchevrin\ProdMergit\Service\GitRunner;
+use Clchevrin\ProdMergit\Service\IgnoreChecker;
+use Clchevrin\ProdMergit\Service\MergitContext;
+use Clchevrin\ProdMergit\Service\MergitSettings;
+use Clchevrin\ProdMergit\Service\ProdConsole;
+use Clchevrin\ProdMergit\Service\ProdMerger;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
-use Symfony\Component\Console\Input\InputArgument;
+use Symfony\Component\Console\Formatter\OutputFormatter;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
 
 /**
- * Déploiement « air-gapped » — contrôle de l'environnement AVANT toute opération.
+ * Passe en revue la configuration et l'état du déploiement, sans rien appliquer.
  *
- * Pourquoi cette commande
- * -----------------------
- * La panne la plus fréquente de ce flux est une divergence de HOST_REMOTE_DIR entre
- * le poste de dév et la production : les deux .env.local désignent des chemins
- * différents, et le relais poussé d'un côté n'est pas celui lu de l'autre. Sans
- * cette commande, l'anomalie n'apparaît qu'au milieu de « mergit:merge », donc sur le
- * serveur, en pleine opération.
+ * Depuis un projet à livrer (dossier décompressé, ou poste de dév), elle contrôle .gitignore, relais,
+ * historique et garde-fou Source-HEAD, puis la prod de MERGIT_TARGET_DIR ; sans cette variable, c'est
+ * un point bloquant. Depuis une prod déployée par mergit (sans MERGIT_TARGET_DIR), elle ne regarde que
+ * la prod : nature, fusion en suspens, modifications non commitées, dépendances, bin/console.
  *
- * « mergit:check » réunit tous ces contrôles au même endroit et n'applique rien : elle
- * se contente de lire. Le seul écrit qu'elle produit est un « fetch » vers FETCH_HEAD,
- * qui ne touche ni les fichiers du projet ni la configuration du dépôt.
- *
- * Ce qu'elle vérifie
- * ------------------
- *   1. git est accessible dans le PATH ;
- *   2. HOST_REMOTE_DIR et HOST_TARGET_DIR sont définies, et la cible existe ;
- *   3. le dossier courant est un dépôt git ;
- *   4. le chemin du relais pointe bien sur un dépôt git valide ;
- *   5. le remote configuré est aligné sur HOST_REMOTE_DIR (détection de la divergence) ;
- *   6. aucune fusion n'est restée en suspens, et l'état de travail est propre ;
- *   7. l'écart de commits entre le dépôt courant et le relais.
- *
- * Elle sort en échec dès qu'un point bloquant est relevé, pour rester utilisable
- * dans un script.
+ * Rien n'est écrit : ni fetch, ni init, ni remote. Elle sort en échec s'il reste un point bloquant,
+ * pour rester utilisable dans un script ; les points d'attention, eux, n'empêchent pas de déployer.
  */
 #[AsCommand(
     name: 'mergit:check',
-    description: "Contrôle l'environnement de déploiement et signale les anomalies, sans rien appliquer.",
+    description: "Contrôle la configuration et l'état du déploiement (relais, archive, prod, dépendances), sans rien appliquer.",
 )]
 final class GitCheckCommand extends AbstractGitCommand
 {
-    /**
-     * Déclare l'argument « name ».
-     */
-    protected function configure(): void
-    {
-        $this->addArgument(
-            'name',
-            InputArgument::OPTIONAL,
-            "Nom du remote/relais (par défaut : déduit de HOST_REMOTE_DIR, puis de composer.json, puis du dossier).",
-        );
-    }
+    /** @var list<string> Points bloquants relevés au fil des contrôles. */
+    private array $problems = [];
 
     /**
-     * Déroule les contrôles et affiche un récapitulatif des anomalies.
-     *
-     * @param InputInterface  $input  Entrée console (argument « name »).
-     * @param OutputInterface $output Sortie console.
-     *
-     * @return int {@see Command::SUCCESS} si tout est en ordre, sinon {@see Command::FAILURE}.
+     * @param GitRunner $runner Exécution de git.
+     * @param MergitContext $context Emplacements du déploiement.
+     * @param DeliveryBuilder $delivery Garde-fou Source-HEAD.
+     * @param ProdMerger $merger Fusion en suspens.
+     * @param DependencyStore $dependencies Dossiers de dépendances de la prod.
+     * @param ProdConsole $console bin/console de la prod.
+     * @param IgnoreChecker $ignore Lecture du .gitignore du projet (dépendances, exclusions).
+     * @param MergitSettings $settings Réglages du projet (exclusions de mergit:pack).
      */
+    public function __construct(
+        private readonly GitRunner $runner,
+        private readonly MergitContext $context,
+        private readonly DeliveryBuilder $delivery,
+        private readonly ProdMerger $merger,
+        private readonly DependencyStore $dependencies,
+        private readonly ProdConsole $console,
+        private readonly IgnoreChecker $ignore,
+        private readonly MergitSettings $settings = new MergitSettings(),
+    ) {
+        parent::__construct($context->projectDir());
+    }
+
+    /** @return int {@see Command::SUCCESS} si rien ne bloque le déploiement, sinon {@see Command::FAILURE}. */
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         $io = $this->initIo($input, $output);
-        $io->title('Contrôle de l’environnement de déploiement');
+        $this->runner->useOutput($output);
+        $io->title('Contrôle du déploiement');
+        $this->problems = [];
 
-        /** @var list<string> $problems Anomalies bloquantes relevées au fil des contrôles. */
-        $problems = [];
+        $this->doSomethingTitle('Outils:');
+        try {
+            $this->ok('git ' . $this->runner->ensureSupported());
+        } catch (GitUnavailableException $e) {
+            $io->error($e->getMessage());
 
-        // --- 1. git est-il utilisable ? Sans lui, rien d'autre n'a de sens. ------
-        if (!$this->ensureGitIsAvailable()) {
             return Command::FAILURE;
         }
-
-        // --- 2. Variables d'environnement. ---------------------------------------
-        $this->doSomethingTitle('Variables d’environnement:');
-        $remoteBase = $this->env('HOST_REMOTE_DIR');
-        $targetDir  = $this->env('HOST_TARGET_DIR');
-
-        if (null === $remoteBase) {
-            $problems[] = "HOST_REMOTE_DIR est absente ou vide : définissez-la dans le .env.local (chemin du dépôt relais bare).";
-            $io->writeln('   - HOST_REMOTE_DIR : <error>absente</error>');
+        $this->ok('PHP ' . \PHP_VERSION . ' (' . \PHP_BINARY . ')');
+        if (class_exists(\ZipArchive::class)) {
+            $this->ok('extension zip');
         } else {
-            $this->ioMap(['HOST_REMOTE_DIR' => $remoteBase]);
+            $this->fail('extension PHP zip absente : les dépendances ne peuvent pas être archivées (activez « extension=zip » dans le php.ini).');
         }
 
-        if (null === $targetDir) {
-            $problems[] = "HOST_TARGET_DIR est absente ou vide : définissez-la dans le .env.local (racine de la prod).";
-            $io->writeln('   - HOST_TARGET_DIR : <error>absente</error>');
-        } elseif (!is_dir($targetDir)) {
-            $problems[] = "HOST_TARGET_DIR pointe sur un dossier inexistant : {$targetDir}";
-            $io->writeln("   - HOST_TARGET_DIR : <error>{$targetDir} (dossier inexistant)</error>");
-        } else {
-            $this->ioMap(['HOST_TARGET_DIR' => $targetDir]);
-        }
+        // Sans MERGIT_TARGET_DIR, seule une prod déployée par mergit est « la prod elle-même » ; tout autre dossier
+        // (poste de dév, dossier décompressé non configuré) est un projet à livrer, à qui il manque la prod.
+        $toProd   = !$this->context->targetIsProject();
+        $fromProd = !$toProd && $this->merger->isProd($this->context->projectDir());
+        $target   = $this->context->targetDir();
+        $io->newLine();
+        $this->ioMap([
+            'lancé depuis' => $this->context->projectDir() . ($fromProd ? ' (la prod elle-même)' : ' (projet à livrer)'),
+            'prod        ' => $fromProd || $toProd ? $target : '—',
+            'relais      ' => $this->context->relayDir() ?? '—',
+        ]);
+        $io->newLine();
 
-        // --- 3. Le dossier courant est-il un dépôt git ? --------------------------
-        $this->doSomethingTitle('Dépôt git courant:');
-        $this->startProcess();
-        $isRepository = is_dir($this->projectDir . '/.git');
-        if ($isRepository) {
-            $this->finishProcess('présent');
-        } else {
-            $this->finishProcess('absent');
-            $io->writeln('     Dans la copie décompressée, « mergit:remote » ou « mergit:push » le créera.');
-            $io->writeln('     Pour la prod, c’est « mergit:baseline » — lancée depuis la copie décompressée.');
-        }
-
-        // --- 4. Le relais existe-t-il réellement ? -------------------------------
-        $relayDir = $this->relayPath();
-        if (null !== $relayDir) {
-            $this->doSomethingTitle('Dépôt relais (bare):');
-            $this->startProcess();
-            if ($this->isGitRepository($relayDir)) {
-                $this->finishProcess("valide : {$relayDir}");
-            } else {
-                $this->finishProcess('');
-                $problems[] = "Aucun dépôt git valide au chemin du relais : {$relayDir}. "
-                    . "Soit le premier « mergit:push » n'a pas encore eu lieu, soit HOST_REMOTE_DIR diverge entre dév et prod.";
-                $io->writeln("   - relais : <error>introuvable ou invalide ({$relayDir})</error>");
+        try {
+            if (!$fromProd) {
+                $this->checkSource();
             }
-        }
-
-        // --- 5. Le remote est-il configuré, et aligné sur HOST_REMOTE_DIR ? ------
-        $name          = $this->resolveRemoteName($input->getArgument('name'));
-        $configuredUrl = null;
-
-        if ($isRepository) {
-            $this->doSomethingTitle("Remote « {$name} »:");
-            $this->startProcess();
-            $remote = $this->git(['remote', 'get-url', $name]);
-            if (!$remote->isSuccessful()) {
-                $this->finishProcess('non configuré (il sera recréé depuis HOST_REMOTE_DIR)');
+            if ($fromProd || $toProd) {
+                $this->checkProd($target, $fromProd ? null : $this->context->projectDir());
             } else {
-                $configuredUrl = trim($remote->getOutput());
-                $this->advanceProcess();
-                // Comparaison tolérante aux séparateurs Windows et au slash final.
-                $normalize = static fn (string $path): string => rtrim(str_replace('\\', '/', $path), '/');
-                if (null !== $relayDir && $normalize($configuredUrl) !== $normalize($relayDir)) {
-                    $this->finishProcess('');
-                    $problems[] = "Le remote « {$name} » pointe sur « {$configuredUrl} » alors que HOST_REMOTE_DIR vaut « {$relayDir} ». "
-                        . "Alignez les deux, sinon la fusion s'appliquera depuis le mauvais dépôt.";
-                    $io->writeln("   - remote : <error>{$configuredUrl}</error>");
-                    $io->writeln("   - .env   : <error>{$relayDir}</error>");
-                } else {
-                    $this->finishProcess("aligné sur HOST_REMOTE_DIR");
-                }
-            }
-        }
-
-        // --- 6. État du dépôt : fusion en suspens, modifications non commitées. ---
-        if ($isRepository) {
-            $this->doSomethingTitle('État du dépôt:');
-            $this->startProcess();
-            $mergeInProgress = $this->git(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'])->isSuccessful();
-            $this->advanceProcess();
-            $dirty = '' !== trim($this->git(['status', '--porcelain'])->getOutput());
-
-            if ($mergeInProgress) {
-                $conflicts = $this->lines($this->git(['diff', '--name-only', '--diff-filter=U'])->getOutput());
-                $this->finishProcess('');
-                $problems[] = [] === $conflicts
-                    ? "Une fusion est en cours mais plus aucun conflit ne subsiste : finalisez-la avec « mergit:audit », ou abandonnez-la avec « mergit:abort »."
-                    : count($conflicts) . " fichier(s) encore en conflit : résolvez-les puis lancez « mergit:audit », ou abandonnez avec « mergit:abort ».";
-                $io->writeln('   - fusion : <error>en cours, non finalisée</error>');
-            } elseif ($dirty) {
-                $this->finishProcess('modifications locales non commitées');
-                $io->writeln('     Elles seront enregistrées automatiquement sous « Delta prod » au prochain « mergit:merge ».');
-            } else {
-                $this->finishProcess('propre, aucune fusion en suspens');
-            }
-        }
-
-        // --- 7. Écart de commits avec le relais. ---------------------------------
-        // On récupère dans FETCH_HEAD plutôt que via le remote : rien n'est écrit
-        // dans la configuration ni dans les refs de suivi.
-        $fetchFrom = $configuredUrl ?? $relayDir;
-        if ($isRepository && null !== $fetchFrom && $this->isGitRepository($fetchFrom)) {
-            $this->doSomethingTitle('Écart avec le relais:');
-            $this->startProcess();
-            $fetch = $this->git(['fetch', $fetchFrom, 'main']);
-            $this->advanceProcess();
-
-            if (!$fetch->isSuccessful()) {
-                $this->finishProcess('');
-                $io->writeln('   - relais : <comment>aucune branche « main » (le premier push n’a pas encore eu lieu)</comment>');
-            } elseif (!$this->git(['rev-parse', '--verify', '--quiet', 'HEAD'])->isSuccessful()) {
-                $this->finishProcess('dépôt courant sans commit');
-            } elseif (!$this->git(['merge-base', 'HEAD', 'FETCH_HEAD'])->isSuccessful()) {
-                $this->finishProcess('histoires non liées (premier déploiement)');
-            } else {
-                $counts = trim($this->git(['rev-list', '--left-right', '--count', 'HEAD...FETCH_HEAD'])->getOutput());
-                [$ahead, $behind] = array_pad(preg_split('/\s+/', $counts) ?: [], 2, '0');
-                $this->finishProcess(
-                    '0' === $behind
-                        ? 'à jour, rien à fusionner'
-                        : "{$behind} commit(s) en attente sur le relais, {$ahead} commit(s) propres au dépôt courant",
+                $this->fail(
+                    "MERGIT_TARGET_DIR est absente : renseignez le chemin de la prod dans le .env.local du dossier décompressé.\n"
+                    . 'Sur le poste de dév, c’est attendu : seul mergit:pack s’y lance, les chemins se renseignent sur le serveur.',
                 );
             }
+        } catch (DeploymentException $e) {
+            $this->fail($e->getMessage());
         }
 
-        // --- Récapitulatif. -------------------------------------------------------
-        if ([] !== $problems) {
+        if ([] !== $this->problems) {
             $io->newLine();
-            $io->warning(count($problems) . ' point(s) à corriger avant de déployer :');
-            $io->listing($problems);
+            $io->warning(\count($this->problems) . ' point(s) bloquant(s) avant de déployer :');
+            $io->listing($this->problems);
 
             return Command::FAILURE;
         }
 
-        $io->success('Environnement conforme, le déploiement peut être lancé.');
+        $io->success('Rien ne bloque le déploiement.');
 
         return Command::SUCCESS;
+    }
+
+    /**
+     * Projet à livrer (dossier décompressé, ou poste de dév) : .gitignore, relais, historique, garde-fou Source-HEAD.
+     *
+     * @throws DeploymentException
+     */
+    private function checkSource(): void
+    {
+        $source = $this->context->projectDir();
+        $relay  = $this->context->relayDir();
+
+        $this->doSomethingTitle('Projet:');
+        $unignored = $this->ignore->unignoredDependencies($source);
+        if ([] === $unignored) {
+            $this->ok('.gitignore : les dépendances du projet sont ignorées');
+        } else {
+            $this->fail(IgnoreChecker::explain($unignored));
+        }
+        $delivered = $this->ignore->deliveredExclusions($source, $this->settings->exclude);
+        if ([] !== $delivered) {
+            $this->fail(IgnoreChecker::explainExclusions($delivered));
+        } elseif ([] !== $this->settings->exclude) {
+            $this->ok('exclusions de mergit:pack : toutes ignorées par le .gitignore');
+        }
+
+        $this->doSomethingTitle('Relais:');
+        if (null === $relay) {
+            $this->fail('MERGIT_RELAY_DIR est absente : renseignez dans le .env.local de ce dossier le chemin du relais (dépôt bare).');
+
+            return;
+        }
+
+        $tip = null;
+        if (!is_dir($relay) || [] === array_diff(scandir($relay) ?: [], ['.', '..'])) {
+            $this->ok('absent ou vide : il sera créé au premier « mergit:merge »');
+        } elseif ("true\n." !== trim(str_replace("\r", '', $this->runner->run(['rev-parse', '--is-bare-repository', '--git-dir'], $relay)->getOutput()))) {
+            $this->fail("MERGIT_RELAY_DIR désigne un dossier qui n'est pas un relais (dépôt git bare) : {$relay}");
+
+            return;
+        } else {
+            $main = $this->runner->run(['rev-parse', '--verify', '--quiet', 'refs/heads/main'], $relay);
+            $tip  = $main->isSuccessful() ? trim($main->getOutput()) : null;
+            $this->ok(null === $tip ? 'présent, aucune livraison encore' : 'dernière livraison ' . $this->describe($tip, $relay));
+        }
+
+        $this->doSomethingTitle('Historique:');
+        $head = $this->runner->run(['rev-parse', '--verify', '--quiet', 'HEAD'], $source);
+        if (!file_exists("{$source}/.git") || !$head->isSuccessful()) {
+            // Projet sans git : « mergit:merge » crée le dépôt ; seul un projet qui en avait un perd le garde-fou.
+            $check = null === $tip ? SourceCheck::FirstDelivery : $this->delivery->checkSource($source, $tip, $relay);
+            if (SourceCheck::NoHistory === $check) {
+                $this->warn("pas d'historique git, alors que la dernière livraison en avait : le garde-fou Source-HEAD ne pourra pas vérifier l'archive");
+            } else {
+                $this->ok('projet sans historique git : « mergit:merge » créera le dépôt ; garde-fou Source-HEAD sans objet');
+            }
+
+            return;
+        }
+        $this->ok('historique présent, HEAD ' . $this->describe(trim($head->getOutput()), $source));
+
+        $this->ok(match ($this->delivery->checkSource($source, $tip, $relay)) {
+            SourceCheck::Verified      => "garde-fou Source-HEAD : l'archive contient la dernière livraison",
+            SourceCheck::FirstDelivery => 'garde-fou Source-HEAD : rien à vérifier (première livraison)',
+            SourceCheck::NoTrailer     => 'garde-fou Source-HEAD : rien à vérifier, projet livré sans historique git',
+            SourceCheck::NoHistory     => 'garde-fou Source-HEAD : vérification impossible',
+        });
+    }
+
+    /**
+     * Prod : nature, fusion en suspens, modifications, remote, dépendances, bin/console.
+     *
+     * @param string|null $source Dossier décompressé, d'où les dépendances seraient copiées ; null depuis la prod.
+     *
+     * @throws DeploymentException
+     */
+    private function checkProd(string $prod, ?string $source): void
+    {
+        $this->doSomethingTitle('Prod:');
+        if (!is_dir($prod)) {
+            $this->warn("nouvelle prod : le dossier n'existe pas, « mergit:merge » le créera après confirmation. Vérifiez le chemin.");
+
+            return;
+        }
+        if ([] === array_diff(scandir($prod) ?: [], ['.', '..'])) {
+            $this->ok('nouvelle prod : dossier vide, rempli par clone au premier « mergit:merge »');
+
+            return;
+        }
+        $head = $this->runner->run(['rev-parse', '--verify', '--quiet', 'HEAD'], $prod);
+        if (!file_exists("{$prod}/.git") || !$head->isSuccessful()) {
+            $this->ok('prod en service sans historique git : son état sera photographié (« Baseline prod ») au premier « mergit:merge »');
+
+            return;
+        }
+
+        $this->ok('prod en service, dernier commit ' . $this->describe(trim($head->getOutput()), $prod));
+        if ($this->merger->mergeInProgress($prod)) {
+            $this->fail('une fusion attend ses arbitrages dans la prod : bouclez-la (mergit:audit) ou abandonnez-la (mergit:merge --abort).');
+        } elseif ('' !== $this->runner->mustRun(['status', '--porcelain'], $prod, 'Lecture de la prod impossible.')) {
+            $this->warn('modifications non commitées : elles seront commitées (« Delta prod ») au prochain « mergit:merge »');
+        }
+
+        $relay = $this->context->relayDir();
+        $url   = $this->runner->run(['remote', 'get-url', $this->context->remoteName()], $prod);
+        if (null !== $source && null !== $relay && $url->isSuccessful() && self::samePath(trim($url->getOutput()), $relay)) {
+            $this->ok('remote « ' . $this->context->remoteName() . ' » aligné sur MERGIT_RELAY_DIR');
+        } elseif (null !== $source && null !== $relay) {
+            $this->warn('remote « ' . $this->context->remoteName() . ' » absent ou différent de MERGIT_RELAY_DIR : il sera réaligné au prochain « mergit:merge »');
+        }
+
+        $this->doSomethingTitle('Dépendances:');
+        $plans = $this->dependencies->plan($prod, 'HEAD', $source);
+        if ([] === $plans) {
+            $this->ok('aucun dossier de dépendances (' . Dependency::folders() . ')');
+        }
+        foreach ($plans as $plan) {
+            $dir = $plan->dependency->value . '/';
+            if (null === $plan->wanted) {
+                $this->ok("{$dir} : {$plan->dependency->lockFile()} n'est pas versionné, rien à suivre");
+            } elseif ($plan->isUpToDate()) {
+                $this->ok("{$dir} : à jour");
+            } elseif ($plan->isAvailable()) {
+                $this->warn("{$dir} : pas à la version qu'attend le code, la copie sera proposée au prochain « mergit:merge »");
+            } else {
+                $this->warn("{$dir} : pas à la version qu'attend le code, et aucune copie disponible (ni dans le dossier décompressé, ni dans les archives)");
+            }
+        }
+        $archives = glob("{$prod}/" . DependencyStore::STORE_DIR . '/*.zip') ?: [];
+        if ([] !== $archives) {
+            $size = array_sum(array_map(static fn (string $file): int => (int) filesize($file), $archives));
+            $this->ok(\count($archives) . ' archive(s) dans ' . DependencyStore::STORE_DIR . ', ' . round($size / 1048576, 1) . ' Mo');
+        }
+
+        if ($this->console->isAvailable($prod)) {
+            $this->ok('bin/console de la prod utilisable (asset-map:compile, cache:clear)');
+        } else {
+            $this->warn('bin/console ou vendor/ absent de la prod : asset-map:compile et cache:clear ne pourront pas y être lancés');
+        }
+    }
+
+    /** Signale un point d'attention, qui n'empêche pas de déployer. */
+    private function warn(string $message): void { $this->io?->writeln("  <comment>!</comment> {$message}"); }
+
+    /** Signale un point bloquant et le retient pour le récapitulatif. */
+    private function fail(string $message): void
+    {
+        $this->io?->writeln('  <error>✗</error> ' . str_replace("\n", "\n    ", $message));
+        $this->problems[] = $message;
+    }
+
+    /** @return string « abc1234 « Livraison 2026-12-08 09:10 — correctif » du 08/12/2026 à 09:10 » */
+    private function describe(string $commit, string $repoDir): string
+    {
+        // Date mise en forme ici plutôt que par git : sous Windows, mieux vaut ne lui passer aucun accent.
+        $fields = explode("\0", trim($this->runner->run(['show', '--no-patch', '--format=%h%x00%ct%x00%s', $commit], $repoDir)->getOutput()), 3);
+
+        return $fields[0] . ' « ' . OutputFormatter::escape($fields[2] ?? '') . ' » du ' . date('d/m/Y à H:i', (int) ($fields[1] ?? 0));
+    }
+
+    /** @return bool True si deux chemins désignent le même dossier (séparateurs, séparateur final, casse sous Windows). */
+    private static function samePath(string $a, string $b): bool
+    {
+        $normalize = static fn (string $path): string => rtrim(str_replace('\\', '/', $path), '/');
+
+        return '\\' === \DIRECTORY_SEPARATOR ? 0 === strcasecmp($normalize($a), $normalize($b)) : $normalize($a) === $normalize($b);
     }
 }

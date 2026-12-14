@@ -17,31 +17,41 @@ declare(strict_types=1);
 
 namespace Clchevrin\ProdMergit\Command;
 
+use Clchevrin\ProdMergit\Console\MergitStyle;
+use Clchevrin\ProdMergit\Exception\DeploymentException;
+use Clchevrin\ProdMergit\Model\ConflictReport;
+use Clchevrin\ProdMergit\Model\ConflictSide;
+use Clchevrin\ProdMergit\Model\Dependency;
+use Clchevrin\ProdMergit\Model\DependencyPlan;
+use Clchevrin\ProdMergit\Service\DependencyStore;
+use Clchevrin\ProdMergit\Service\ProdConsole;
 use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Formatter\OutputFormatter;
 use Symfony\Component\Console\Helper\ProgressIndicator;
+use Symfony\Component\Console\Helper\QuestionHelper;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
+use Symfony\Component\Console\Question\ConfirmationQuestion;
 use Symfony\Component\Console\Style\SymfonyStyle;
 use Symfony\Component\DependencyInjection\Attribute\Autowire;
 use Symfony\Component\Process\Process;
 
 /**
- * Base commune aux commandes de déploiement git (push, merge, audit, deps).
+ * Socle des commandes mergit : affichage des étapes, questions, conflits, fin de déploiement.
  *
- * Centralise ce que partagent les commandes du flux de déploiement « air-gapped » :
- *   - l'exécution d'une commande git (avec gestion de la verbosité et sans timeout) ;
- *   - la lecture des variables d'environnement ;
- *   - l'affichage des validations d'étape (« ✓ »), des titres et d'un indicateur de progression ;
- *   - la résolution du nom de remote, la construction du chemin du relais, le test « est-ce un dépôt git ? ».
- *
- * Les classes filles n'ont qu'à déclarer leur {@see \Symfony\Component\Console\Attribute\AsCommand},
- * leur configure() et leur execute() ; le constructeur (injection de %kernel.project_dir%)
- * est hérité tel quel.
+ * Les commandes partagent une même présentation (titre d'étape en vert, indicateur de progression,
+ * résultat sur la même ligne) et les mêmes questions « [o/N] », où « non » est la réponse par défaut
+ * et celle du mode non interactif (-n). Le travail lui-même est dans les services (src/Service/).
  */
 abstract class AbstractGitCommand extends Command
 {
-    /** Nombre maximum de chemins affichés par catégorie avant troncature. */
+    /** Nombre maximum de lignes affichées par liste avant troncature. */
     protected const MAX_LISTED = 40;
+
+    /** Arrêt d'une commande de prod lancée sans MERGIT_TARGET_DIR ailleurs que dans une prod déployée par mergit. */
+    protected const NOT_A_PROD = "MERGIT_TARGET_DIR est absente, et ce dossier n'est pas une prod déployée par mergit.\n"
+        . " - Dossier décompressé : renseignez MERGIT_RELAY_DIR et MERGIT_TARGET_DIR dans son .env.local.\n"
+        . ' - Poste de dév : seul mergit:pack s’y lance.';
 
     /** Style de sortie de l'exécution courante (initialisé via {@see self::initIo()}). */
     protected ?SymfonyStyle $io = null;
@@ -49,249 +59,95 @@ abstract class AbstractGitCommand extends Command
     /** Indicateur de progression (spinner) de l'exécution courante. */
     private ?ProgressIndicator $progressIndicator = null;
 
-    /**
-     * @param string $projectDir Racine du projet Symfony, répertoire de travail des commandes git.
-     */
-    public function __construct(
-        #[Autowire('%kernel.project_dir%')]
-        protected readonly string $projectDir,
-    ) {
+    /** @param string $projectDir Racine du projet depuis lequel la commande est lancée. */
+    public function __construct(#[Autowire('%kernel.project_dir%')] protected readonly string $projectDir)
+    {
         parent::__construct();
     }
 
-    /**
-     * Initialise et renvoie le style de sortie pour l'exécution courante.
-     *
-     * @param InputInterface  $input  Entrée console.
-     * @param OutputInterface $output Sortie console.
-     *
-     * @return SymfonyStyle Le style prêt à l'emploi (aussi mémorisé dans {@see self::$io}).
-     */
+    /** @return SymfonyStyle Style de sortie de l'exécution courante, aussi mémorisé dans {@see self::$io} ; ses erreurs passent en -q ({@see MergitStyle}). */
     protected function initIo(InputInterface $input, OutputInterface $output): SymfonyStyle
     {
         $this->progressIndicator = new ProgressIndicator($output);
 
-        return $this->io = new SymfonyStyle($input, $output);
+        return $this->io = new MergitStyle($input, $output);
     }
 
-    /**
-     * Exécute une commande git et renvoie le processus terminé.
-     *
-     * Respecte la verbosité : en -v la commande lancée est affichée, en -vv sa sortie
-     * également. Pas de timeout (un add/commit/push sur un gros projet peut être long).
-     *
-     * @param list<string>             $args Arguments transmis à git (sans le mot « git »).
-     * @param string|null              $cwd  Répertoire de travail ; null = racine du projet.
-     * @param array<string,string>|null $env  Variables d'environnement ajoutées à celles héritées
-     *                                       (ex. GIT_INDEX_FILE pour travailler sur un index jetable).
-     *
-     * @return Process Le processus déjà exécuté (interroger isSuccessful(), getOutput()…).
-     */
-    protected function git(array $args, ?string $cwd = null, ?array $env = null): Process
-    {
-        $process = new Process(['git', ...$args], $cwd ?? $this->projectDir, $env);
-        $process->setTimeout(null);
+    /** Affiche un message de validation d'étape (« ✓ … »). */
+    protected function ok(string $message): void { $this->io?->writeln("  <info>✓</info> {$message}"); }
 
-        if ($this->io?->isVerbose()) {
-            $this->io->writeln(sprintf('    <comment>$ git %s</comment>', implode(' ', $args)));
-        }
+    /** Affiche en vert le titre d'une étape. */
+    protected function doSomethingTitle(string $message): void { $this->io?->writeln("<info>{$message}</info>"); }
 
-        $process->run();
+    /** Démarre l'indicateur de progression. */
+    protected function startProcess(): void { $this->progressIndicator?->start('Tâche en cours...'); }
 
-        if ($this->io?->isVeryVerbose()) {
-            $detail = trim($process->getOutput() . "\n" . $process->getErrorOutput());
-            if ('' !== $detail) {
-                $this->io->writeln('    ' . str_replace("\n", "\n    ", $detail));
-            }
-        }
+    /** Fait avancer l'indicateur de progression d'un cran. */
+    protected function advanceProcess(): void { $this->progressIndicator?->advance(); }
 
-        return $process;
-    }
+    /** Arrête l'indicateur de progression sur un message de fin (« échec » en cas d'erreur). */
+    protected function finishProcess(string $message): void { $this->progressIndicator?->finish($message); }
 
     /**
-     * Vérifie que git est utilisable, en annonçant l'étape comme les autres.
+     * Annonce une étape, l'exécute sous l'indicateur de progression, puis affiche son résultat.
      *
-     * C'est le tout premier contrôle de chaque commande : sans binaire git, aucune
-     * des étapes suivantes n'a de sens, et le message d'erreur doit être le même
-     * partout. L'appelant se contente de traduire un « false » en
-     * {@see \Symfony\Component\Console\Command\Command::FAILURE}.
+     * En cas d'exception, l'indicateur est clos sur « échec » avant qu'elle ne remonte : le message
+     * d'erreur s'affiche alors sous l'étape qui l'a produit.
      *
-     * @return bool True si git répond, false après affichage de l'erreur.
+     * @template T
+     *
+     * @param string $title Titre de l'étape.
+     * @param callable(): T $task Travail à effectuer.
+     * @param callable(T): string $done Message de fin, construit à partir du résultat.
+     *
+     * @return T Résultat de $task.
      */
-    protected function ensureGitIsAvailable(): bool
+    protected function step(string $title, callable $task, callable $done): mixed
     {
-        $this->doSomethingTitle('Vérification de la présence de git:');
+        $this->doSomethingTitle($title);
         $this->startProcess();
-        $version = $this->git(['--version']);
 
-        if (!$version->isSuccessful()) {
-            $this->finishProcess('');
-            $this->io?->error("Git est introuvable dans le PATH. Installez-le (ou ajoutez-le au PATH) puis relancez.");
+        try {
+            $result = $task();
+        } catch (\Throwable $e) {
+            $this->finishProcess('échec');
 
+            throw $e;
+        }
+
+        $this->finishProcess($done($result));
+
+        return $result;
+    }
+
+    /**
+     * Pose une question oui/non, « [o/N] » : « non » par défaut, et d'office en mode non interactif (-n).
+     *
+     * « o » comme « y » valent oui. Rien de ce qui modifie le relais ou la prod n'est appliqué sans cette réponse.
+     */
+    protected function confirm(InputInterface $input, string $question): bool
+    {
+        $io = $this->io;
+        if (null === $io) {
             return false;
         }
 
-        $this->finishProcess(trim($version->getOutput()) . ' détecté');
+        $answer = (new QuestionHelper())->ask($input, $io, new ConfirmationQuestion(" <info>{$question}</info> [o/N] ", false, '/^[oy]/i'));
+        $io->newLine();
 
-        return true;
+        return true === $answer;
     }
 
     /**
-     * Lit une variable d'environnement chargée par Symfony (.env). Null si absente/vide.
+     * Affiche une liste de paires « clé : valeur » (valeurs en vert).
      *
-     * @param string $name Nom de la variable.
-     *
-     * @return string|null La valeur, ou null si absente ou vide.
+     * @param array<string, string> $map
      */
-    protected function env(string $name): ?string
+    protected function ioMap(array $map): void
     {
-        $value = $_ENV[$name] ?? $_SERVER[$name] ?? getenv($name);
-
-        if (false === $value || '' === $value) {
-            return null;
+        foreach ($map as $key => $value) {
+            $this->io?->writeln("   - {$key} : <info>{$value}</info>");
         }
-
-        return (string) $value;
-    }
-
-    /**
-     * Affiche un message de validation d'étape (« ✓ … »).
-     *
-     * @param string $message Texte à afficher.
-     */
-    protected function ok(string $message): void
-    {
-        $this->io?->writeln("  <info>✓</info> {$message}");
-    }
-
-    /**
-     * Affiche en vert le titre d'une instruction en cours.
-     *
-     * @param string $message Texte à afficher.
-     */
-    protected function doSomethingTitle(string $message): void
-    {
-        $this->io?->writeln("<info>{$message}</info>");
-    }
-
-    /**
-     * Déduit le nom du dépôt relais, en snake_case.
-     *
-     * Priorité : argument explicite, sinon dernier segment de HOST_REMOTE_DIR,
-     * sinon champ « name » de composer.json, sinon nom du dossier du projet.
-     * On ne conserve que la partie après un éventuel « / ».
-     *
-     * @param string|null $argument Valeur de l'argument « name » (null si absent).
-     *
-     * @return string Nom normalisé, non vide (repli : « projet »).
-     */
-    protected function resolveRemoteName(?string $argument): string
-    {
-        // Argument explicite → on l'utilise directement (nettoyé).
-        if (null !== $argument && '' !== $argument) {
-            $raw = $argument;
-            if (str_contains($raw, '/')) {
-                $raw = substr($raw, strrpos($raw, '/') + 1);
-            }
-            $snake = preg_replace('/[^a-z0-9]+/', '', strtolower($raw)) ?? '';
-            return $snake ?: 'projet';
-        }
-
-        // Priorité 1 : dernière composante de HOST_REMOTE_DIR (chemin explicite).
-        $hostRemoteDir = $this->env('HOST_REMOTE_DIR');
-        if (null !== $hostRemoteDir && '' !== $hostRemoteDir) {
-            $raw = basename(rtrim(str_replace('\\', '/', $hostRemoteDir), '/'));
-            $snake = preg_replace('/[^a-z0-9]+/', '', strtolower($raw)) ?? '';
-            if ('' !== $snake) {
-                return $snake;
-            }
-        }
-
-        // Priorité 2 : champ « name » de composer.json.
-        $composer = $this->projectDir . '/composer.json';
-        if (is_file($composer)) {
-            $data = json_decode((string) file_get_contents($composer), true);
-            $raw  = \is_array($data) ? ($data['name'] ?? null) : null;
-            if (null !== $raw && '' !== $raw) {
-                if (str_contains($raw, '/')) {
-                    $raw = substr($raw, strrpos($raw, '/') + 1);
-                }
-                $snake = preg_replace('/[^a-z0-9]+/', '', strtolower($raw)) ?? '';
-                if ('' !== $snake) {
-                    return $snake;
-                }
-            }
-        }
-
-        // Priorité 3 : nom du dossier projet.
-        $raw   = basename($this->projectDir);
-        $snake = preg_replace('/[^a-z0-9]+/', '', strtolower($raw)) ?? '';
-
-        return $snake ?: 'projet';
-    }
-
-    /**
-     * Renvoie le chemin du dépôt relais : HOST_REMOTE_DIR, séparateurs de fin retirés.
-     *
-     * Le nom du remote n'entre PAS dans ce chemin : HOST_REMOTE_DIR désigne
-     * directement le dépôt bare, et non un dossier qui en contiendrait plusieurs.
-     * Un relais correspond donc à un projet ; déployer deux projets suppose deux
-     * valeurs distinctes de HOST_REMOTE_DIR.
-     *
-     * @return string|null Chemin du dépôt relais (bare), ou null si HOST_REMOTE_DIR est absente.
-     */
-    protected function relayPath(): ?string
-    {
-        $base = $this->env('HOST_REMOTE_DIR');
-
-        return null === $base ? null : rtrim($base, "/\\");
-    }
-
-    /**
-     * Découpe une sortie git multi-lignes en liste de chemins non vides.
-     *
-     * @param string $output Sortie brute de git.
-     *
-     * @return list<string>
-     */
-    protected function lines(string $output): array
-    {
-        return array_values(array_filter(explode("\n", trim($output))));
-    }
-
-    /**
-     * Classe une sortie « git diff --name-status » par nature de changement.
-     *
-     * Le format est le même quel que soit le sens de la comparaison : « mergit:diff »
-     * l'utilise pour ce que la fusion apporterait en prod, « mergit:preview » pour ce
-     * que le push déposerait sur le relais.
-     *
-     * @param list<string> $status Lignes brutes renvoyées par git.
-     *
-     * @return array{A: list<string>, M: list<string>, D: list<string>, R: list<string>}
-     *         Chemins classés en ajouts, modifications, suppressions et renommages.
-     */
-    protected function classifyChanges(array $status): array
-    {
-        /** @var array{A: list<string>, M: list<string>, D: list<string>, R: list<string>} $changes */
-        $changes = ['A' => [], 'M' => [], 'D' => [], 'R' => []];
-
-        foreach ($status as $line) {
-            $parts = preg_split('/\t/', $line) ?: [];
-            $code  = substr((string) ($parts[0] ?? ''), 0, 1);
-            $path  = $parts[1] ?? null;
-
-            if (null === $path || !isset($changes[$code])) {
-                continue;
-            }
-
-            // Un renommage porte l'ancien ET le nouveau chemin.
-            $changes[$code][] = 'R' === $code && isset($parts[2])
-                ? "{$path} → {$parts[2]}"
-                : $path;
-        }
-
-        return $changes;
     }
 
     /**
@@ -303,64 +159,206 @@ abstract class AbstractGitCommand extends Command
      */
     protected function truncate(array $items): array
     {
-        if (count($items) <= self::MAX_LISTED) {
+        if (\count($items) <= self::MAX_LISTED) {
             return $items;
         }
 
-        $shown     = array_slice($items, 0, self::MAX_LISTED);
-        $remaining = count($items) - self::MAX_LISTED;
-        $shown[]   = "… et {$remaining} autre(s)";
-
-        return $shown;
-    }
-
-    /** Démarre l'indicateur de progression (spinner). */
-    protected function startProcess(): void
-    {
-        $this->progressIndicator?->start('Tâche en cours...');
-    }
-
-    /** Fait avancer l'indicateur de progression d'un cran. */
-    protected function advanceProcess(): void
-    {
-        $this->progressIndicator?->advance();
+        return [...\array_slice($items, 0, self::MAX_LISTED), '… et ' . (\count($items) - self::MAX_LISTED) . ' autre(s)'];
     }
 
     /**
-     * Arrête l'indicateur de progression en affichant un message final.
+     * Une ligne par fichier en conflit, avec ce qu'il demande.
      *
-     * @param string $message Message de fin (vide pour un échec).
+     * @param bool $clickable True pour une fusion réelle : chaque marqueur est désigné par « chemin absolu:ligne »,
+     *                        lien vers le fichier ; false pour une simulation, où rien n'est encore écrit sur le disque.
+     *
+     * @return list<string>
      */
-    protected function finishProcess(string $message): void
+    protected function conflictLines(ConflictReport $report, bool $clickable): array
     {
-        $this->progressIndicator?->finish($message);
-    }
+        $lines = [];
 
-    /**
-     * Affiche une liste de paires « clé : valeur » (valeurs en vert).
-     *
-     * @param array<string,string> $map
-     */
-    protected function ioMap(array $map): void
-    {
-        foreach ($map as $key => $value) {
-            $this->io?->writeln("   - {$key} : <info>{$value}</info>");
+        foreach ($report->markers as $conflict) {
+            $where   = $clickable ? $this->fileLink($conflict->absolutePath, $conflict->location()) : OutputFormatter::escape($conflict->path);
+            $lines[] = "{$where} — {$conflict->count} bloc(s) à arbitrer";
         }
+        foreach ($report->deletions as $conflict) {
+            $lines[] = OutputFormatter::escape($conflict->path) . (ConflictSide::Dev === $conflict->deletedIn
+                ? ' — supprimé en dév, modifié en prod'
+                : ' — supprimé en prod, modifié en dév');
+        }
+        foreach ($report->binaries as $path) {
+            $lines[] = OutputFormatter::escape($path) . ' — modifié des deux côtés, sans fusion ligne à ligne possible : une version à choisir';
+        }
+
+        return $lines;
     }
 
     /**
-     * Vérifie qu'un chemin existe et qu'il s'agit d'un dépôt git (bare ou non).
+     * Libellé cliquable vers un fichier local.
      *
-     * @param string $dir Chemin absolu à tester.
-     *
-     * @return bool True si le dossier est un dépôt git valide.
+     * Symfony n'émet pas le lien dans le terminal de PhpStorm, qui rend de lui-même cliquable un texte
+     * « chemin:ligne » : le libellé est donc toujours le chemin absolu, suivi de la ligne.
      */
-    protected function isGitRepository(string $dir): bool
+    protected function fileLink(string $absolutePath, string $label): string
     {
-        if (!is_dir($dir)) {
+        // Chaque segment est encodé (espaces, accents), sauf la lettre de lecteur « C: ».
+        $segments = array_map(
+            static fn (string $segment): string => 1 === preg_match('/^[A-Za-z]:$/', $segment) ? $segment : rawurlencode($segment),
+            explode('/', str_replace('\\', '/', $absolutePath)),
+        );
+
+        return '<href=file:///' . ltrim(implode('/', $segments), '/') . '>' . OutputFormatter::escape($label) . '</>';
+    }
+
+    /**
+     * Propose de mettre en place les dossiers de dépendances qu'attend le code de la prod.
+     *
+     * Rien n'est demandé pour un dossier déjà à jour ; chaque copie est confirmée ([o/N]).
+     *
+     * @param string|null $sourceDir Dossier décompressé (B) ; null si la commande est lancée depuis la prod.
+     * @param string|null $before Code d'avant le déploiement ; null pour une nouvelle prod.
+     *
+     * @return bool True si au moins un dossier a été mis en place.
+     *
+     * @throws DeploymentException
+     */
+    protected function offerDependencies(InputInterface $input, DependencyStore $store, string $prodDir, ?string $sourceDir, ?string $before): bool
+    {
+        $io = $this->io;
+        if (null === $io) {
             return false;
         }
 
-        return $this->git(['rev-parse', '--git-dir'], $dir)->isSuccessful();
+        $plans  = $store->plan($prodDir, 'HEAD', $sourceDir, $before);
+        $copied = false;
+        $this->doSomethingTitle('Dépendances:');
+        if ([] === $plans) {
+            $this->ok('aucun dossier de dépendances (' . Dependency::folders() . ')');
+        }
+
+        foreach ($plans as $plan) {
+            $dir  = $plan->dependency->value . '/';
+            $lock = $plan->dependency->lockFile();
+
+            if (null === $plan->wanted) {
+                $this->ok("{$dir} : {$lock} n'est pas versionné, rien à suivre");
+            } elseif ($plan->isUpToDate()) {
+                $this->ok("{$dir} : à jour ({$lock} {$plan->wanted})");
+            } elseif (!$plan->isAvailable()) {
+                $io->warning(
+                    "{$dir} : la version qu'attend le code ({$lock} {$plan->wanted}) n'est ni dans le dossier décompressé,\n"
+                    . 'ni dans ' . DependencyStore::STORE_DIR . '. '
+                    . (null === $sourceDir
+                        ? 'Relancez « mergit:merge » depuis le dossier décompressé : la prod étant à jour, il ne proposera que les dépendances.'
+                        : "Le dossier décompressé n'a pas cette version : refaites l'archive (« mergit:pack ») après « composer install »."),
+                );
+            } else {
+                $io->writeln("   {$dir} — " . self::dependencyReason($plan));
+                if ($this->confirm($input, "Copier {$dir} dans la prod ?")) {
+                    $archive = $plan->dependency->archiveName($plan->wanted);
+                    $this->step(
+                        "Mise en place de {$dir}:",
+                        static fn (): array => $store->install($prodDir, $plan),
+                        static fn (array $pruned): string => "en place (archive {$archive})"
+                            . ([] === $pruned ? '' : ' ; ' . \count($pruned) . ' ancienne(s) archive(s) supprimée(s) (dependencies.keep)'),
+                    );
+                    $copied = true;
+                }
+            }
+        }
+
+        return $copied;
+    }
+
+    /**
+     * Propose asset-map:compile (si la prod utilise AssetMapper), cache:clear, puis les commandes « post_deploy »,
+     * avec le bin/console de la prod.
+     *
+     * Chaque commande tourne dans son propre processus : lancée depuis la prod juste après le remplacement
+     * de vendor/, elle démarre sur le nouveau. Une commande « post_deploy » qui échoue arrête les suivantes :
+     * une migration ratée ne doit pas être suivie d'un traitement qui compte sur elle.
+     *
+     * @param string|null $before Code d'avant ; null pour une nouvelle prod, où la compilation est recommandée.
+     * @param list<string> $postDeploy Commandes du projet à proposer ensuite (jamais au rollback : il ne ramène pas la base).
+     *
+     * @return bool False si une commande de la prod a échoué (l'erreur est affichée).
+     */
+    protected function offerAssetsAndCache(InputInterface $input, ProdConsole $console, string $prodDir, ?string $before, array $postDeploy = []): bool
+    {
+        $io = $this->io;
+        if (null === $io) {
+            return true;
+        }
+
+        if (!$console->isAvailable($prodDir)) {
+            $io->note('bin/console ou vendor/ absent de la prod : asset-map:compile, cache:clear et les commandes post_deploy ne peuvent pas y être lancés.');
+
+            return true;
+        }
+
+        $ok = true;
+        if ($console->usesAssetMapper($prodDir)) {
+            $hint = $console->assetsChanged($prodDir, $before) ? ' (recommandé : importmap.php ou assets/ ont changé)' : '';
+            if ($this->confirm($input, "Recompiler les assets dans public/ (asset-map:compile) ?{$hint}")) {
+                $ok = $this->runProdConsole($console, $prodDir, 'asset-map:compile');
+            }
+        }
+        if ($this->confirm($input, 'Vider le cache de la prod (cache:clear) ?')) {
+            $ok = $this->runProdConsole($console, $prodDir, 'cache:clear') && $ok;
+        }
+
+        foreach ($postDeploy as $index => $command) {
+            if (!$this->confirm($input, "Lancer « php bin/console {$command} » dans la prod ?")) {
+                continue;
+            }
+            if (!$this->runProdConsole($console, $prodDir, $command)) {
+                $left = \array_slice($postDeploy, $index + 1);
+                if ([] !== $left) {
+                    $io->note("Commandes post_deploy non proposées après cet échec : " . implode(', ', $left));
+                }
+
+                return false;
+            }
+        }
+
+        return $ok;
+    }
+
+    /**
+     * @param string $command Commande et ses arguments, séparés par des espaces (« doctrine:migrations:migrate --allow-no-migration »).
+     *
+     * @return bool True si la commande de la prod a réussi ; sinon son erreur est affichée.
+     */
+    private function runProdConsole(ProdConsole $console, string $prodDir, string $command): bool
+    {
+        $args    = preg_split('/\s+/', trim($command), -1, \PREG_SPLIT_NO_EMPTY) ?: [$command];
+        $process = $this->step(
+            "php bin/console {$command}:",
+            fn (): Process => $console->run($prodDir, $args),
+            static fn (Process $process): string => $process->isSuccessful() ? 'fait' : 'échec',
+        );
+        $detail = OutputFormatter::escape(trim($process->getErrorOutput() ?: $process->getOutput()));
+
+        if (!$process->isSuccessful()) {
+            $this->io?->error("« php bin/console {$command} » a échoué dans la prod :\n{$detail}");
+
+            return false;
+        }
+        if ($this->io?->isVeryVerbose() && '' !== $detail) {
+            $this->io->writeln('    ' . str_replace("\n", "\n    ", $detail));
+        }
+
+        return true;
+    }
+
+    /** @return string Pourquoi une copie est proposée. */
+    private static function dependencyReason(DependencyPlan $plan): string
+    {
+        return match (true) {
+            !$plan->presentInProd     => 'absent de la prod → copie indispensable',
+            null === $plan->installed => 'version en place inconnue → copie recommandée',
+            default                   => "{$plan->dependency->lockFile()} modifié → copie recommandée",
+        };
     }
 }

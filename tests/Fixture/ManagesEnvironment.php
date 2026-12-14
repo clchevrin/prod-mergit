@@ -17,14 +17,14 @@ namespace Clchevrin\ProdMergit\Tests\Fixture;
 /**
  * Pose et restaure des variables d'environnement le temps d'un test.
  *
- * AbstractGitCommand::env() consulte successivement $_ENV, $_SERVER puis getenv().
- * Les trois sources sont donc écrites ensemble, sans quoi une valeur héritée du
- * poste pourrait masquer celle du test — et la suite deviendrait dépendante de la
- * machine qui l'exécute.
+ * MergitContext et ProdConsole consultent successivement $_ENV, $_SERVER puis
+ * getenv(). Les trois sources sont donc écrites ensemble, sans quoi une valeur
+ * héritée du poste pourrait masquer celle du test — et la suite deviendrait dépendante
+ * de la machine qui l'exécute.
  */
 trait ManagesEnvironment
 {
-    /** @var array<string, array{0: string|null, 1: string|null, 2: string|false}> */
+    /** @var array<string, array{0: mixed, 1: mixed, 2: string|false}> Valeurs d'origine, restituées telles quelles. */
     private array $environmentBackup = [];
 
     /**

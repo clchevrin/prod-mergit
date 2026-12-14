@@ -17,7 +17,13 @@ declare(strict_types=1);
 
 namespace Clchevrin\ProdMergit\Command;
 
+use Clchevrin\ProdMergit\Exception\DeploymentException;
+use Clchevrin\ProdMergit\Model\Dependency;
+use Clchevrin\ProdMergit\Service\GitRunner;
+use Clchevrin\ProdMergit\Service\IgnoreChecker;
+use Clchevrin\ProdMergit\Service\MergitSettings;
 use FilesystemIterator;
+use InvalidArgumentException;
 use RecursiveCallbackFilterIterator;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
@@ -26,51 +32,14 @@ use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputArgument;
 use Symfony\Component\Console\Input\InputInterface;
+use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
+use Symfony\Component\DependencyInjection\Attribute\Autowire;
 use Symfony\Component\Filesystem\Filesystem;
 use ZipArchive;
 
 /**
  * Déploiement « air-gapped » — fabrication de l'archive de transfert.
- *
- * Pourquoi cette commande
- * -----------------------
- * Tout le flux suppose que le dossier du projet a d'abord été transporté sur le
- * serveur : c'est là que le dépôt relais est créé, puis fusionné dans la production.
- * Or ce transport était la seule étape laissée à l'explorateur de fichiers, avec
- * les erreurs que cela suppose — un dossier oublié, une sélection incomplète, un
- * zip fait depuis le mauvais niveau.
- *
- * Structure de l'archive
- * ----------------------
- * L'archive contient le dossier du projet LUI-MÊME, pas son contenu en vrac :
- *
- *     monprojet-20260804-153012.zip
- *       └── monprojet/
- *             ├── src/
- *             ├── vendor/
- *             └── ...
- *
- * Une fois décompressée sur le serveur, on obtient donc un dossier « monprojet »
- * propre, et non une centaine d'entrées déversées à l'endroit où l'on se trouvait.
- *
- * Contenu
- * -------
- * Tout est embarqué, sans exception : le code, « vendor/ », « node_modules/ » et
- * « .git ». Le .git a son importance — c'est lui qui permet à « mergit:push », lancé
- * depuis le dossier décompressé, de repartir de l'historique existant au lieu d'en
- * recréer un neuf à chaque transfert (ce qui obligerait ensuite chaque fusion à
- * accepter des histoires non liées).
- *
- * Deux exceptions, et elles sont volontaires : les liens symboliques (ils feraient
- * boucler le parcours, et leur cible n'a pas de sens sur une autre machine) et les
- * archives déjà produites par cette commande, qui autrement grossiraient à chaque
- * passage. Les unes comme les autres sont annoncées en fin d'exécution.
- *
- * Verbosité
- * ---------
- *   - normal : le récapitulatif (nombre de fichiers, taille, chemin de l'archive) ;
- *   - `-v`   : affiche en plus les éléments écartés, un par un.
  */
 #[AsCommand(
     name: 'mergit:pack',
@@ -91,22 +60,38 @@ final class GitPackCommand extends AbstractGitCommand
     /** Nombre maximum d'éléments écartés affichés avant troncature. */
     private const MAX_SKIPPED = 20;
 
+    /** Nombre de dossiers les plus lourds listés quand l'archive dépasse la taille maximale. */
+    private const HEAVIEST_SHOWN = 5;
+
     /**
-     * Déclare l'argument « destination ».
+     * @param string $projectDir Racine du projet à archiver.
+     * @param GitRunner $runner Exécution de git, qui suit la verbosité de la commande (-v, -vv).
+     * @param IgnoreChecker $ignore Lecture du .gitignore (dépendances, exclusions).
+     * @param MergitSettings $settings Réglages du projet (taille maximale, exclusions).
      */
+    public function __construct(
+        #[Autowire('%kernel.project_dir%')] string $projectDir,
+        private readonly GitRunner $runner,
+        private readonly IgnoreChecker $ignore,
+        private readonly MergitSettings $settings = new MergitSettings(),
+    ) {
+        parent::__construct($projectDir);
+    }
+
+    /** Déclare l'argument « destination » et les options « max-size », « exclude » et « no-config ». */
     protected function configure(): void
     {
-        $this->addArgument(
-            'destination',
-            InputArgument::OPTIONAL,
-            "Dossier de sortie, ou chemin complet du .zip (par défaut : la racine du projet).",
-        );
+        $this
+            ->addArgument('destination', InputArgument::OPTIONAL, 'Dossier de sortie, ou chemin complet du .zip (par défaut : la racine du projet).')
+            ->addOption('max-size', null, InputOption::VALUE_OPTIONAL, 'Taille maximale du zip (500M, 2G…), à la place de pack.max_size ; 0 : pas de limite ; sans valeur : celle du YAML.')
+            ->addOption('exclude', null, InputOption::VALUE_OPTIONAL | InputOption::VALUE_IS_ARRAY, 'Chemin à laisser hors du zip, en plus de pack.exclude (répétable) ; sans valeur : ignorée.')
+            ->addOption('no-config', null, InputOption::VALUE_NONE, 'Ignore config/packages/prod_mergit.yaml : seules les options comptent.');
     }
 
     /**
      * Construit l'archive de transfert du projet.
      *
-     * @param InputInterface  $input  Entrée console (argument « destination »).
+     * @param InputInterface $input Entrée console (argument « destination »).
      * @param OutputInterface $output Sortie console.
      *
      * @return int {@see Command::SUCCESS} ou {@see Command::FAILURE}.
@@ -114,6 +99,7 @@ final class GitPackCommand extends AbstractGitCommand
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         $io = $this->initIo($input, $output);
+        $this->runner->useOutput($output);
         $io->title('Archive de transfert du projet');
 
         if (!class_exists(ZipArchive::class)) {
@@ -125,10 +111,63 @@ final class GitPackCommand extends AbstractGitCommand
         $root = rtrim(str_replace('\\', '/', $this->projectDir), '/');
         $rootName = basename($root);
 
+        try {
+            $settings = $this->resolveSettings($input);
+        } catch (InvalidArgumentException $e) {
+            $io->error($e->getMessage());
+
+            return Command::FAILURE;
+        }
+        $exclusions = [...$settings['config'], ...$settings['options']];
+
+        $this->doSomethingTitle('Réglages:');
+        $this->ioMap([
+            'taille maximale' => null === $settings['maxSize'] ? 'aucune' : $this->humanSize($settings['maxSize']) . " ({$settings['sizeOrigin']})",
+            'exclusions     ' => self::describeExclusions($settings['config'], $settings['options']),
+        ]);
+        if (true === $input->getOption('no-config')) {
+            $io->writeln('   - config/packages/prod_mergit.yaml ignoré (--no-config)');
+        }
+
+        // Dépendances et exclusions doivent être ignorées par le .gitignore (-v : commandes git, -vv : chemin par chemin).
+        try {
+            $review = $this->step('Contrôle du .gitignore:', fn (): array => $this->reviewIgnore($root, $exclusions), self::describeReview(...));
+        } catch (DeploymentException $e) {
+            $io->error($e->getMessage());
+
+            return Command::FAILURE;
+        }
+        if ($io->isVeryVerbose()) {
+            foreach ([...$review['dependencies'], ...$review['exclusions']] as $status) {
+                $io->writeln("    {$status['path']} : " . ($status['ignored'] ? '<info>ignoré</info>' : '<comment>non ignoré, donc livré</comment>'));
+            }
+        }
+        $dependencies = [];
+        foreach ($review['dependencies'] as $status) {
+            if (!$status['ignored']) {
+                $dependencies[] = Dependency::from(rtrim($status['path'], '/'));
+            }
+        }
+        $delivered = array_values(array_map(
+            static fn (array $status): string => $status['path'],
+            array_filter($review['exclusions'], static fn (array $status): bool => !$status['ignored']),
+        ));
+        if ([] !== $dependencies) {
+            $io->error(IgnoreChecker::explain($dependencies));
+
+            return Command::FAILURE;
+        }
+        if ([] !== $delivered) {
+            $io->error(IgnoreChecker::explainExclusions($delivered));
+
+            return Command::FAILURE;
+        }
+
         // --- Étape 1 : où écrire l'archive ? -------------------------------------
         $this->doSomethingTitle('Destination:');
         $this->startProcess();
-        $archivePath = $this->resolveArchivePath($input->getArgument('destination'), $root, $rootName);
+        $destination = $input->getArgument('destination');
+        $archivePath = $this->resolveArchivePath(\is_string($destination) ? $destination : null, $root, $rootName);
 
         try {
             (new Filesystem())->mkdir(\dirname($archivePath));
@@ -143,7 +182,7 @@ final class GitPackCommand extends AbstractGitCommand
         // --- Étape 2 : parcours du projet. ---------------------------------------
         $this->doSomethingTitle('Inventaire du projet:');
         $this->startProcess();
-        $scan = $this->scan($root, $rootName, $archivePath);
+        $scan = $this->scan($root, $rootName, $archivePath, $exclusions);
         $this->finishProcess(
             count($scan['files']) . ' fichier(s), ' . count($scan['dirs']) . ' dossier(s)',
         );
@@ -206,15 +245,36 @@ final class GitPackCommand extends AbstractGitCommand
         }
         $this->finishProcess("{$added} fichier(s) compressé(s)");
 
-        // --- Étape 4 : récapitulatif. --------------------------------------------
+        // --- Étape 4 : taille, mesurée sur le zip écrit (vendor/ se compresse beaucoup). --
         clearstatcache(true, $archivePath);
+        $size = (int) filesize($archivePath);
+        if (null !== $settings['maxSize'] && $size > $settings['maxSize']) {
+            $heaviest = $this->heaviest($archivePath, $rootName);
+            @unlink($archivePath);
+            $io->error(
+                "L'archive fait {$this->humanSize($size)}, au-delà de la limite de {$this->humanSize($settings['maxSize'])} ({$settings['sizeOrigin']}) :"
+                . ' elle a été supprimée.',
+            );
+            $this->doSomethingTitle('Le plus lourd, une fois compressé:');
+            $io->listing($heaviest);
+            $io->writeln([
+                'Excluez ce qui n’a pas à partir (--exclude, ou pack.exclude dans config/packages/prod_mergit.yaml),',
+                'ou levez la limite le temps d’un lancement : --max-size=0',
+            ]);
+            $io->newLine();
+
+            return Command::FAILURE;
+        }
+
+        // --- Étape 5 : récapitulatif. --------------------------------------------
         $this->ioMap([
             'archive        ' => $archivePath,
             'racine interne ' => $rootName . '/',
             'fichiers       ' => (string) $added,
-            'taille         ' => $this->humanSize((int) filesize($archivePath)),
+            'taille         ' => $this->humanSize($size),
         ]);
 
+        $this->reportSkipped($scan['excluded'], 'Exclus par la configuration ou les options');
         $this->reportSkipped($scan['links'], 'Liens symboliques ignorés (leur cible n’aurait pas de sens sur le serveur)');
         $this->reportSkipped($scan['archives'], 'Archives précédentes ignorées (elles auraient gonflé celle-ci)');
 
@@ -224,22 +284,13 @@ final class GitPackCommand extends AbstractGitCommand
         $io->writeln("  1. déposer « " . basename($archivePath) . " » sur le serveur et le décompresser");
         $io->newLine();
 
-        $io->writeln("  2. depuis le dossier « {$rootName} » décompressé :");
+        $io->writeln("  2. dans le dossier « {$rootName} » décompressé, renseigner MERGIT_RELAY_DIR et MERGIT_TARGET_DIR");
+        $io->writeln('     dans le .env.local (à créer s’il n’y est pas), puis :');
         $io->writeln([
-            '       php bin/console mergit:remote     # où en est le relais ?',
-            '       php bin/console mergit:preview    # ce qui partirait',
-            '       php bin/console mergit:push       # envoi vers le relais',
-            '       php bin/console mergit:baseline   # seulement si la prod n’a pas encore de .git',
-            '       php bin/console mergit:deps       # copie de vendor/ et node_modules/ vers la prod',
-        ]);
-        $io->newLine();
-
-        $io->writeln('  3. depuis la prod :');
-        $io->writeln([
-            '       php bin/console mergit:check      # contrôle de l’environnement',
-            '       php bin/console mergit:diff       # ce que la fusion apporterait',
-            '       php bin/console mergit:merge      # application',
-            '       php bin/console mergit:audit      # seulement en cas de conflit',
+            '       php bin/console mergit:check            # configuration, relais, prod, dépendances',
+            '       php bin/console mergit:merge --dry-run  # ce que la fusion changerait en prod',
+            '       php bin/console mergit:merge            # livraison, fusion, dépendances, cache',
+            '       php bin/console mergit:audit            # seulement en cas de conflit',
         ]);
         $io->newLine();
 
@@ -254,8 +305,8 @@ final class GitPackCommand extends AbstractGitCommand
      * racine du projet.
      *
      * @param string|null $destination Valeur de l'argument « destination ».
-     * @param string      $root        Racine du projet, séparateurs normalisés.
-     * @param string      $rootName    Nom du dossier du projet.
+     * @param string $root Racine du projet, séparateurs normalisés.
+     * @param string $rootName Nom du dossier du projet.
      *
      * @return string Chemin absolu du fichier .zip.
      */
@@ -295,18 +346,20 @@ final class GitPackCommand extends AbstractGitCommand
      * @param string $root        Racine du projet, séparateurs normalisés.
      * @param string $rootName    Nom du dossier du projet, base du nom des archives.
      * @param string $archivePath Chemin de l'archive en cours de production.
+     * @param list<string> $exclusions Chemins à laisser de côté, relatifs à la racine (casse ignorée, comme sous Windows).
      *
-     * @return array{files: list<string>, dirs: list<string>, links: list<string>, archives: list<string>}
+     * @return array{files: list<string>, dirs: list<string>, links: list<string>, archives: list<string>, excluded: list<string>}
      *         Chemins relatifs à la racine du projet.
      */
-    private function scan(string $root, string $rootName, string $archivePath): array
+    private function scan(string $root, string $rootName, string $archivePath, array $exclusions = []): array
     {
-        $files = $dirs = $links = $archives = [];
+        $files = $dirs = $links = $archives = $excluded = [];
 
         // Nom des archives déjà produites par cette commande : « <projet>-<horodatage>.zip ».
         $archivePattern  = '/^' . preg_quote($rootName, '/') . '-\d{8}-\d{6}\.zip$/i';
         $currentArchive  = str_replace('\\', '/', $archivePath);
         $rootLength      = \strlen($root) + 1;
+        $excludedPaths   = array_map(strtolower(...), $exclusions);
 
         $directory = new RecursiveDirectoryIterator(
             $root,
@@ -315,12 +368,20 @@ final class GitPackCommand extends AbstractGitCommand
 
         $filter = new RecursiveCallbackFilterIterator(
             $directory,
-            function (SplFileInfo $file) use (&$links, &$archives, $root, $rootLength, $archivePattern, $currentArchive): bool {
+            function (SplFileInfo $file) use (&$links, &$archives, &$excluded, $root, $rootLength, $archivePattern, $currentArchive, $excludedPaths): bool {
                 $path = str_replace('\\', '/', $file->getPathname());
 
                 // Les liens symboliques feraient boucler le parcours (node_modules en est plein).
                 if ($file->isLink()) {
                     $links[] = substr($path, $rootLength);
+
+                    return false;
+                }
+
+                // Exclusions : un dossier exclu n'est pas parcouru.
+                $relative = substr($path, $rootLength);
+                if (\in_array(strtolower($relative), $excludedPaths, true)) {
+                    $excluded[] = $relative;
 
                     return false;
                 }
@@ -357,13 +418,142 @@ final class GitPackCommand extends AbstractGitCommand
             }
         }
 
-        return ['files' => $files, 'dirs' => $dirs, 'links' => $links, 'archives' => $archives];
+        return ['files' => $files, 'dirs' => $dirs, 'links' => $links, 'archives' => $archives, 'excluded' => $excluded];
+    }
+
+    /**
+     * Réglages de ce lancement : défaut (pas de limite, pas d'exclusion) < YAML (sauf --no-config) < options.
+     *
+     * Une option absente, écrite seule (« --max-size ») ou vide (« --max-size= ») n'est pas renseignée :
+     * c'est la valeur du YAML qui s'applique.
+     *
+     * @param InputInterface $input Entrée console (options « max-size », « exclude » et « no-config »).
+     *
+     * @return array{maxSize: int|null, sizeOrigin: string, config: list<string>, options: list<string>}
+     *         Taille en octets et sa provenance, exclusions venues du YAML puis des seules options.
+     *
+     * @throws InvalidArgumentException Taille illisible, ou chemin absolu, hors du projet ou protégé.
+     */
+    private function resolveSettings(InputInterface $input): array
+    {
+        $config = true === $input->getOption('no-config') ? new MergitSettings() : $this->settings;
+        $maxSize = $config->maxSize;
+        $sizeOrigin = 'configuration';
+        $option = self::filled($input->getOption('max-size'));
+        if (null !== $option) {
+            $maxSize    = MergitSettings::parseSize($option);
+            $sizeOrigin = 'option';
+        }
+
+        $options = [];
+        foreach ((array) $input->getOption('exclude') as $path) {
+            $path = self::filled($path);
+            if (null !== $path) {
+                $options[] = MergitSettings::exclusion($path);
+            }
+        }
+
+        return ['maxSize' => $maxSize, 'sizeOrigin' => $sizeOrigin, 'config' => $config->exclude, 'options' => array_values(array_diff($options, $config->exclude))];
+    }
+
+    /** @return string|null Valeur d'une option, ou null si elle n'est pas renseignée (absente, écrite seule ou vide). */
+    private static function filled(mixed $value): ?string { return \is_string($value) && '' !== trim($value) ? $value : null; }
+
+    /**
+     * Ce que le .gitignore fait des dossiers de dépendances utilisés et des exclusions présentes, en une seule lecture.
+     *
+     * @param list<string> $exclusions Exclusions de ce lancement, relatives à la racine.
+     *
+     * @return array{dependencies: list<array{path: string, ignored: bool}>, exclusions: list<array{path: string, ignored: bool}>}
+     *
+     * @throws DeploymentException
+     */
+    private function reviewIgnore(string $root, array $exclusions): array
+    {
+        $folders  = IgnoreChecker::folders(IgnoreChecker::usedDependencies($root));
+        $statuses = $this->ignore->statuses($root, [...$folders, ...IgnoreChecker::presentPaths($root, $exclusions)]);
+
+        return ['dependencies' => \array_slice($statuses, 0, \count($folders)), 'exclusions' => \array_slice($statuses, \count($folders))];
+    }
+
+    /**
+     * @param array{dependencies: list<array{path: string, ignored: bool}>, exclusions: list<array{path: string, ignored: bool}>} $review
+     *
+     * @return string « 2 chemin(s), tous ignorés », « 1 chemin(s) non ignoré(s) sur 2 » ou « rien à contrôler ».
+     */
+    private static function describeReview(array $review): string
+    {
+        $all     = [...$review['dependencies'], ...$review['exclusions']];
+        $refused = \count(array_filter($all, static fn (array $status): bool => !$status['ignored']));
+
+        return match (true) {
+            [] === $all   => 'rien à contrôler',
+            0 === $refused => \count($all) . ' chemin(s), tous ignorés',
+            default       => "{$refused} chemin(s) non ignoré(s) sur " . \count($all),
+        };
+    }
+
+    /**
+     * @param list<string> $config Exclusions du YAML.
+     * @param list<string> $options Exclusions ajoutées par les options.
+     *
+     * @return string « var/cache, var/log (configuration) + public/uploads (option) », ou « aucune ».
+     */
+    private static function describeExclusions(array $config, array $options): string
+    {
+        $parts = [];
+        if ([] !== $config) {
+            $parts[] = implode(', ', $config) . ' (configuration)';
+        }
+        if ([] !== $options) {
+            $parts[] = implode(', ', $options) . ' (option)';
+        }
+
+        return [] === $parts ? 'aucune' : implode(' + ', $parts);
+    }
+
+    /**
+     * Ce qui pèse le plus dans l'archive, par dossier (ou fichier) de premier niveau.
+     *
+     * @return list<string> « vendor/ — 118.4 Mo », du plus lourd au plus léger.
+     */
+    private function heaviest(string $archivePath, string $rootName): array
+    {
+        $zip = new ZipArchive();
+        if (true !== $zip->open($archivePath, ZipArchive::RDONLY)) {
+            return [];
+        }
+
+        $prefix = $rootName . '/';
+        $sizes  = [];
+        for ($i = 0; $i < $zip->numFiles; ++$i) {
+            $stat = $zip->statIndex($i);
+            if (false === $stat || !str_starts_with($stat['name'], $prefix)) {
+                continue;
+            }
+
+            $relative = substr($stat['name'], \strlen($prefix));
+            $slash    = strpos($relative, '/');
+            $top      = false === $slash ? $relative : substr($relative, 0, $slash + 1);
+            if ('' !== $top) {
+                $sizes[$top] = ($sizes[$top] ?? 0) + $stat['comp_size'];
+            }
+        }
+        $zip->close();
+        arsort($sizes);
+
+        $lines = [];
+        foreach (\array_slice($sizes, 0, self::HEAVIEST_SHOWN, true) as $top => $size) {
+            $lines[] = "{$top} — {$this->humanSize($size)}";
+        }
+
+        return $lines;
     }
 
     /**
      * Signale ce qui a été volontairement laissé de côté.
      *
-     * En mode normal, seul le nombre est annoncé ; le détail apparaît avec `-v`.
+     * En mode normal, seul le nombre est annoncé ; le détail apparaît avec `-v`, en entier avec `-vv`.
      *
      * @param list<string> $items Chemins écartés.
      * @param string       $label Motif de l'exclusion.
@@ -381,9 +571,9 @@ final class GitPackCommand extends AbstractGitCommand
             return;
         }
 
-        $shown = \array_slice($items, 0, self::MAX_SKIPPED);
-        if (count($items) > self::MAX_SKIPPED) {
-            $shown[] = '… et ' . (count($items) - self::MAX_SKIPPED) . ' autre(s)';
+        $shown = $io->isVeryVerbose() ? $items : \array_slice($items, 0, self::MAX_SKIPPED);
+        if (count($items) > count($shown)) {
+            $shown[] = '… et ' . (count($items) - count($shown)) . ' autre(s) (-vv pour tout voir)';
         }
         $io->listing($shown);
     }
