@@ -17,8 +17,10 @@ declare(strict_types=1);
 
 namespace Clchevrin\ProdMergit\Command;
 
+use Clchevrin\ProdMergit\Console\MergitStyle;
 use Clchevrin\ProdMergit\Exception\DeploymentException;
 use Clchevrin\ProdMergit\Exception\GitUnavailableException;
+use Clchevrin\ProdMergit\Model\Dependency;
 use Clchevrin\ProdMergit\Service\ConfigWriter;
 use Clchevrin\ProdMergit\Service\GitRunner;
 use Clchevrin\ProdMergit\Service\IgnoreChecker;
@@ -28,16 +30,16 @@ use Clchevrin\ProdMergit\Service\ProdMerger;
 use InvalidArgumentException;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
-use Symfony\Component\Console\Formatter\OutputFormatter;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
-use Symfony\Component\Console\Style\SymfonyStyle;
 
 /**
  * Renseigne par questions les chemins du serveur (.env.local) et les réglages du projet (YAML).
  *
  * Se lance sur le poste de dév comme dans le dossier décompressé, jamais dans la prod. Chaque question
- * propose la valeur en place ; rien n'est écrit sans confirmation.
+ * propose la valeur en place ({@see MergitStyle::field()}). Les deux fichiers sont toujours écrits en entier,
+ * valeurs vides comprises, après une confirmation en [O/n] : n'écrivant que la configuration du dossier courant,
+ * ni le relais ni la prod, init est la seule commande où Entrée vaut « oui ».
  */
 #[AsCommand(
     name: 'mergit:init',
@@ -45,11 +47,8 @@ use Symfony\Component\Console\Style\SymfonyStyle;
 )]
 final class GitInitCommand extends AbstractGitCommand
 {
-    /** Réponse qui vide un réglage. */
-    private const NONE = '-';
-
     /**
-     * @param GitRunner $runner Exécution de git (contrôle du relais).
+     * @param GitRunner $git Exécution de git (contrôle du relais).
      * @param MergitContext $context Emplacements actuels.
      * @param ProdMerger $merger Reconnaissance d'une prod.
      * @param IgnoreChecker $ignore Exclusions ignorées par le .gitignore.
@@ -57,7 +56,7 @@ final class GitInitCommand extends AbstractGitCommand
      * @param MergitSettings $settings Réglages actuels, proposés par défaut.
      */
     public function __construct(
-        private readonly GitRunner $runner,
+        private readonly GitRunner $git,
         private readonly MergitContext $context,
         private readonly ProdMerger $merger,
         private readonly IgnoreChecker $ignore,
@@ -69,129 +68,141 @@ final class GitInitCommand extends AbstractGitCommand
 
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
-        $io = $this->initIo($input, $output);
-        $this->runner->useOutput($output);
-        $io->title('Configuration de prod-mergit');
+        $this->initIo($input, $output);
+        $this->git->useOutput($output);
+        $this->io->title('Configuration de prod-mergit');
         $project = $this->context->projectDir();
 
         if (!$input->isInteractive()) {
-            $io->error('mergit:init pose des questions : lancez-la sans « -n ».');
+            $this->io->error('mergit:init pose des questions : lancez-la sans « -n ».');
 
             return Command::FAILURE;
         }
         try {
-            $this->runner->ensureSupported();
+            $this->git->ensureSupported();
         } catch (GitUnavailableException $e) {
-            $io->error($e->getMessage());
+            $this->io->error($e->getMessage());
 
             return Command::FAILURE;
         }
         if ($this->merger->isProd($project)) {
-            $io->error("Ce dossier est une prod déployée par mergit : mergit:init se lance sur le poste de dév ou dans le dossier décompressé.");
+            $this->io->error("Ce dossier est une prod déployée par mergit : mergit:init se lance sur le poste de dév ou dans le dossier décompressé.");
 
             return Command::FAILURE;
         }
 
         try {
-            $this->paths($input, $io, $project);
-            $this->projectSettings($input, $io, $project);
+            $this->paths($project);
+            $this->projectSettings($project);
         } catch (DeploymentException $e) {
-            $io->error($e->getMessage());
+            $this->io->error($e->getMessage());
 
             return Command::FAILURE;
         }
 
-        $io->success('Configuration terminée. Pour la vérifier : php bin/console mergit:check');
+        $this->io->success('Configuration terminée. Pour la vérifier : php bin/console mergit:check');
 
         return Command::SUCCESS;
     }
 
     /** @throws DeploymentException */
-    private function paths(InputInterface $input, SymfonyStyle $io, string $project): void
+    private function paths(string $project): void
     {
-        $this->doSomethingTitle('Chemins du serveur (' . ConfigWriter::ENV_FILE . '):');
-        $io->writeln('  Entrée : garder la valeur proposée. Sur le poste de dév, laissez vide ce que vous ne connaissez pas encore.');
+        $this->io->section('Chemins du serveur (' . ConfigWriter::ENV_FILE . ')');
 
-        $relay  = $this->askValue($io, 'Relais, dépôt git bare dédié (MERGIT_RELAY_DIR)', $this->context->relayDir(), fn (string $path): string => $this->relay($path, $project), null);
-        $target = $this->askValue(
-            $io,
-            'Racine de la prod (MERGIT_TARGET_DIR)',
-            $this->context->targetIsProject() ? null : $this->context->targetDir(),
-            fn (string $path): string => $this->target($path, $project, $relay),
-            null,
+        $relay  = $this->io->field(
+            'Relais, dépôt git bare dédié',
+            current: $this->context->relayDir(),
+            example: 'C:/git/relay',
+            format: 'chemin complet d’un dossier réservé au relais, absent ou vide la première fois',
+            parse: fn (string $path): string => $this->relay($path, $project),
+            none: null,
+            noneMeans: 'rien pour l’instant, à renseigner plus tard',
+        );
+        $target = $this->io->field(
+            'Racine de la prod',
+            current: $this->context->targetIsProject() ? null : $this->context->targetDir(),
+            example: 'C:/var/www',
+            format: 'chemin complet du site sur le serveur',
+            parse: fn (string $path): string => $this->target($path, $project, $relay),
+            none: null,
+            noneMeans: 'rien pour l’instant, à renseigner plus tard',
         );
         if (null !== $relay) {
-            $this->ok("relais {$relay} — " . (self::isEmptyDir($relay) ? 'absent ou vide : créé au premier « mergit:merge »' : 'relais existant'));
+            $this->io->ok("relais {$relay} — " . (self::isEmptyDir($relay) ? 'absent ou vide : créé au premier « mergit:merge »' : 'relais existant'));
         }
         if (null !== $target) {
-            $this->ok("prod {$target} — " . (is_dir($target) ? 'dossier existant' : 'nouvelle prod : le dossier sera créé au premier « mergit:merge »'));
+            $this->io->ok("prod {$target} — " . (is_dir($target) ? 'dossier existant' : 'nouvelle prod : le dossier sera créé au premier « mergit:merge »'));
         }
 
-        $values = array_filter(['MERGIT_RELAY_DIR' => $relay, 'MERGIT_TARGET_DIR' => $target], static fn (?string $value): bool => null !== $value);
-        if ([] === $values) {
-            $io->writeln('  rien à écrire');
-
-            return;
-        }
-
+        // Sans réponse, la variable est écrite vide : le .env.local montre ce qui reste à renseigner (vide vaut absente).
+        $values = ['MERGIT_RELAY_DIR' => $relay ?? '', 'MERGIT_TARGET_DIR' => $target ?? ''];
         $exists = is_file("{$project}/" . ConfigWriter::ENV_FILE);
         $what   = $exists ? 'Mettre à jour ' . ConfigWriter::ENV_FILE . ' (seules ces lignes changent) ?' : 'Créer ' . ConfigWriter::ENV_FILE . ' avec ces lignes ?';
-        foreach ($values as $name => $value) {
-            $io->writeln('    ' . OutputFormatter::escape("{$name}='{$value}'"));
-        }
-        if ($this->confirm($input, $what)) {
+        $this->io->preview(array_map(ConfigWriter::envLine(...), array_keys($values), array_values($values)));
+        $this->io->newLine();
+        if ($this->io->confirm($what, default: true)) {
             $this->writer->writeEnv($project, $values);
-            $this->ok(ConfigWriter::ENV_FILE . ' écrit');
+            $this->io->ok(ConfigWriter::ENV_FILE . ' écrit');
         }
     }
 
     /** @throws DeploymentException */
-    private function projectSettings(InputInterface $input, SymfonyStyle $io, string $project): void
+    private function projectSettings(string $project): void
     {
-        $this->doSomethingTitle('Réglages du projet (' . ConfigWriter::SETTINGS_FILE . '):');
-        $io->writeln('  Entrée : garder la valeur proposée ; « ' . self::NONE . ' » : aucune.');
+        $this->io->section('Réglages du projet (' . ConfigWriter::SETTINGS_FILE . ')');
 
         $current  = $this->settings;
         $settings = new MergitSettings(
-            $this->askValue($io, 'Taille maximale du zip (800K, 500M, 2G)', MergitSettings::formatSize($current->maxSize), MergitSettings::parseSize(...), null),
-            $this->askValue($io, 'Chemins à laisser hors du zip, séparés par des virgules', self::joined($current->exclude), fn (string $paths): array => $this->exclusions($paths, $project), []),
-            $this->askValue($io, 'Versions de dépendances gardées en prod', null === $current->keep ? null : (string) $current->keep, MergitSettings::parseKeep(...), null),
-            $this->askValue($io, 'Commandes à proposer après la fusion, séparées par des virgules', self::joined($current->postDeploy), self::split(...), []),
+            $this->io->field(
+                'Taille maximale du zip',
+                current: MergitSettings::formatSize($current->maxSize),
+                example: '500M',
+                format: 'un nombre suivi de K, M ou G',
+                parse: MergitSettings::parseSize(...),
+                none: null,
+                noneMeans: 'pas de limite',
+            ),
+            $this->io->listField(
+                'Chemins à laisser hors du zip',
+                current: $current->exclude,
+                examples: ['var/cache', 'var/log'],
+                format: 'depuis la racine du projet',
+                parse: fn (array $paths): array => $this->exclusions($paths, $project),
+                noneMeans: 'aucune exclusion, tout est mis dans le zip',
+                notes: ['Condition' => 'être ignorés par le .gitignore'],
+            ),
+            $this->io->field(
+                'Versions de dépendances à garder en prod',
+                current: null === $current->keep ? null : (string) $current->keep,
+                example: '3',
+                format: 'un nombre, au moins 1',
+                parse: MergitSettings::parseKeep(...),
+                none: null,
+                noneMeans: 'toutes les versions sont gardées',
+                notes: ['Dossiers' => Dependency::folders(), 'Utilité' => 'mergit:rollback y retrouve les dépendances d’avant'],
+            ),
+            $this->io->listField(
+                'Commandes à proposer après la fusion',
+                current: $current->postDeploy,
+                examples: ['doctrine:migrations:migrate', 'app:reindex'],
+                format: 'sans « php bin/console »',
+                parse: static fn (array $commands): array => array_map(MergitSettings::command(...), $commands),
+                noneMeans: 'aucune commande',
+                notes: ['Inutile' => 'cache:clear et asset-map:compile, déjà proposées'],
+                commaAllowed: true,
+            ),
         );
 
-        $io->writeln(array_map(static fn (string $line): string => '    ' . OutputFormatter::escape($line), explode("\n", rtrim(ConfigWriter::renderSettings($settings)))));
-        $io->newLine();
+        $this->io->preview(explode("\n", rtrim(ConfigWriter::renderSettings($settings))));
+        $this->io->newLine();
         if (is_file("{$project}/" . ConfigWriter::SETTINGS_FILE)) {
-            $io->warning(ConfigWriter::SETTINGS_FILE . ' existe : il sera réécrit avec ces valeurs (les commentaires ajoutés à la main seront perdus).');
+            $this->io->warning(ConfigWriter::SETTINGS_FILE . ' existe : il sera réécrit avec ces valeurs (les commentaires ajoutés à la main seront perdus).');
         }
-        if ($this->confirm($input, 'Écrire ' . ConfigWriter::SETTINGS_FILE . ' ?')) {
+        if ($this->io->confirm('Écrire ' . ConfigWriter::SETTINGS_FILE . ' ?', default: true)) {
             $this->writer->writeSettings($project, $settings);
-            $this->ok(ConfigWriter::SETTINGS_FILE . ' écrit');
+            $this->io->ok(ConfigWriter::SETTINGS_FILE . ' écrit');
         }
-    }
-
-    /**
-     * Pose une question ; une réponse refusée par $parse est redemandée avec son message.
-     *
-     * @template T
-     *
-     * @param string|null $current Valeur en place, proposée par défaut.
-     * @param callable(string): T $parse Lecture de la réponse ; lève InvalidArgumentException pour la redemander.
-     * @param T $none Valeur pour « - », ou pour une réponse vide sans valeur proposée.
-     *
-     * @return T
-     */
-    private function askValue(SymfonyStyle $io, string $question, ?string $current, callable $parse, mixed $none): mixed
-    {
-        $result = $none;
-        $io->ask($question, $current, static function (mixed $answer) use ($parse, $none, &$result): mixed {
-            $text   = \is_string($answer) ? trim($answer, " \t\"'") : '';
-            $result = '' === $text || self::NONE === $text ? $none : $parse($text);
-
-            return $answer;
-        });
-
-        return $result;
     }
 
     /** @throws InvalidArgumentException Chemin relatif, ou dossier qui n'est pas un relais. */
@@ -202,7 +213,7 @@ final class GitInitCommand extends AbstractGitCommand
             throw new InvalidArgumentException('Le relais ne peut pas être ce dossier même : il faut un dossier dédié.');
         }
         if (!self::isEmptyDir($path)) {
-            $answer = $this->runner->run(['rev-parse', '--is-bare-repository', '--git-dir'], $path)->getOutput();
+            $answer = $this->git->run(['rev-parse', '--is-bare-repository', '--git-dir'], $path)->getOutput();
             if ("true\n." !== trim(str_replace("\r", '', $answer))) {
                 throw new InvalidArgumentException("« {$path} » n'est pas un relais (dépôt git bare) : indiquez un dossier dédié, absent ou vide la première fois.");
             }
@@ -226,14 +237,16 @@ final class GitInitCommand extends AbstractGitCommand
     }
 
     /**
+     * @param list<string> $paths
+     *
      * @return list<string>
      *
-     * @throws InvalidArgumentException Chemin protégé, hors du projet, ou non ignoré par le .gitignore.
+     * @throws InvalidArgumentException Joker, chemin protégé, hors du projet, ou non ignoré par le .gitignore.
      * @throws DeploymentException
      */
-    private function exclusions(string $paths, string $project): array
+    private function exclusions(array $paths, string $project): array
     {
-        $exclude   = array_values(array_unique(array_map(MergitSettings::exclusion(...), self::split($paths))));
+        $exclude   = array_values(array_unique(array_map(MergitSettings::exclusion(...), $paths)));
         $delivered = $this->ignore->deliveredExclusions($project, $exclude);
         if ([] !== $delivered) {
             throw new InvalidArgumentException(IgnoreChecker::explainExclusions($delivered));
@@ -247,7 +260,7 @@ final class GitInitCommand extends AbstractGitCommand
     {
         $path = rtrim(str_replace('\\', '/', $path), '/');
         if (!str_starts_with($path, '/') && 1 !== preg_match('#^[A-Za-z]:/#', $path)) {
-            throw new InvalidArgumentException("« {$path} » : chemin absolu attendu (ex. C:/git/relais-facturation).");
+            throw new InvalidArgumentException("« {$path} » : chemin complet attendu (ex. C:/git/relay).");
         }
 
         return $path;
@@ -256,10 +269,4 @@ final class GitInitCommand extends AbstractGitCommand
     private static function same(string $a, string $b): bool { return strtolower(rtrim(str_replace('\\', '/', $a), '/')) === strtolower(rtrim(str_replace('\\', '/', $b), '/')); }
 
     private static function isEmptyDir(string $path): bool { return !is_dir($path) || [] === array_diff(scandir($path) ?: [], ['.', '..']); }
-
-    /** @return list<string> */
-    private static function split(string $list): array { return array_values(array_filter(array_map(trim(...), explode(',', $list)), static fn (string $item): bool => '' !== $item)); }
-
-    /** @param list<string> $items */
-    private static function joined(array $items): ?string { return [] === $items ? null : implode(', ', $items); }
 }
