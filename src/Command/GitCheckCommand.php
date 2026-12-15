@@ -81,22 +81,22 @@ final class GitCheckCommand extends AbstractGitCommand
     /** @return int {@see Command::SUCCESS} si rien ne bloque le déploiement, sinon {@see Command::FAILURE}. */
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
-        $io = $this->initIo($input, $output);
+        $this->initIo($input, $output);
         $this->runner->useOutput($output);
-        $io->title('Contrôle du déploiement');
+        $this->io->title('Contrôle du déploiement');
         $this->problems = [];
 
-        $this->doSomethingTitle('Outils:');
+        $this->io->stepTitle('Outils:');
         try {
-            $this->ok('git ' . $this->runner->ensureSupported());
+            $this->io->ok('git ' . $this->runner->ensureSupported());
         } catch (GitUnavailableException $e) {
-            $io->error($e->getMessage());
+            $this->io->error($e->getMessage());
 
             return Command::FAILURE;
         }
-        $this->ok('PHP ' . \PHP_VERSION . ' (' . \PHP_BINARY . ')');
+        $this->io->ok('PHP ' . \PHP_VERSION . ' (' . \PHP_BINARY . ')');
         if (class_exists(\ZipArchive::class)) {
-            $this->ok('extension zip');
+            $this->io->ok('extension zip');
         } else {
             $this->fail('extension PHP zip absente : les dépendances ne peuvent pas être archivées (activez « extension=zip » dans le php.ini).');
         }
@@ -106,13 +106,7 @@ final class GitCheckCommand extends AbstractGitCommand
         $toProd   = !$this->context->targetIsProject();
         $fromProd = !$toProd && $this->merger->isProd($this->context->projectDir());
         $target   = $this->context->targetDir();
-        $io->newLine();
-        $this->ioMap([
-            'lancé depuis' => $this->context->projectDir() . ($fromProd ? ' (la prod elle-même)' : ' (projet à livrer)'),
-            'prod        ' => $fromProd || $toProd ? $target : '—',
-            'relais      ' => $this->context->relayDir() ?? '—',
-        ]);
-        $io->newLine();
+        $this->checkEnvironment($fromProd, $toProd);
 
         try {
             if (!$fromProd) {
@@ -120,27 +114,48 @@ final class GitCheckCommand extends AbstractGitCommand
             }
             if ($fromProd || $toProd) {
                 $this->checkProd($target, $fromProd ? null : $this->context->projectDir());
-            } else {
-                $this->fail(
-                    "MERGIT_TARGET_DIR est absente : renseignez le chemin de la prod dans le .env.local du dossier décompressé.\n"
-                    . 'Sur le poste de dév, c’est attendu : seul mergit:pack s’y lance, les chemins se renseignent sur le serveur.',
-                );
             }
         } catch (DeploymentException $e) {
             $this->fail($e->getMessage());
         }
 
         if ([] !== $this->problems) {
-            $io->newLine();
-            $io->warning(\count($this->problems) . ' point(s) bloquant(s) avant de déployer :');
-            $io->listing($this->problems);
+            $this->io->newLine();
+            $this->io->warning(\count($this->problems) . ' point(s) bloquant(s) avant de déployer :');
+            $this->io->listing($this->problems);
 
             return Command::FAILURE;
         }
 
-        $io->success('Rien ne bloque le déploiement.');
+        $this->io->success('Rien ne bloque le déploiement.');
 
         return Command::SUCCESS;
+    }
+
+    /**
+     * Dossier de lancement et chemins du serveur, tels que lus dans le .env.local : une variable absente d'un projet à livrer bloque.
+     *
+     * Seule leur présence est contrôlée ici ; ce qu'ils désignent l'est dans les sections « Relais » et « Prod ».
+     */
+    private function checkEnvironment(bool $fromProd, bool $toProd): void
+    {
+        $relay = $this->context->relayDir();
+
+        $this->io->stepTitle('Environnement:');
+        $this->io->ok('lancé depuis ' . $this->context->projectDir() . ($fromProd ? ' (la prod elle-même)' : ' (projet à livrer)'));
+        if (null !== $relay) {
+            $this->io->ok("MERGIT_RELAY_DIR : {$relay}");
+        } elseif (!$fromProd) {
+            $this->fail('MERGIT_RELAY_DIR est absente : renseignez dans le .env.local de ce dossier le chemin du relais (dépôt bare).');
+        }
+        if ($toProd) {
+            $this->io->ok('MERGIT_TARGET_DIR : ' . $this->context->targetDir());
+        } elseif (!$fromProd) {
+            $this->fail(
+                "MERGIT_TARGET_DIR est absente : renseignez le chemin de la prod dans le .env.local du dossier décompressé.\n"
+                . 'Sur le poste de dév, c’est attendu : seul mergit:pack s’y lance, les chemins se renseignent sur le serveur.',
+            );
+        }
     }
 
     /**
@@ -153,10 +168,10 @@ final class GitCheckCommand extends AbstractGitCommand
         $source = $this->context->projectDir();
         $relay  = $this->context->relayDir();
 
-        $this->doSomethingTitle('Projet:');
+        $this->io->stepTitle('Projet:');
         $unignored = $this->ignore->unignoredDependencies($source);
         if ([] === $unignored) {
-            $this->ok('.gitignore : les dépendances du projet sont ignorées');
+            $this->io->ok('.gitignore : les dépendances du projet sont ignorées');
         } else {
             $this->fail(IgnoreChecker::explain($unignored));
         }
@@ -164,19 +179,18 @@ final class GitCheckCommand extends AbstractGitCommand
         if ([] !== $delivered) {
             $this->fail(IgnoreChecker::explainExclusions($delivered));
         } elseif ([] !== $this->settings->exclude) {
-            $this->ok('exclusions de mergit:pack : toutes ignorées par le .gitignore');
+            $this->io->ok('exclusions de mergit:pack : toutes ignorées par le .gitignore');
         }
 
-        $this->doSomethingTitle('Relais:');
+        // Variable absente : déjà signalée dans « Environnement ».
         if (null === $relay) {
-            $this->fail('MERGIT_RELAY_DIR est absente : renseignez dans le .env.local de ce dossier le chemin du relais (dépôt bare).');
-
             return;
         }
 
+        $this->io->stepTitle('Relais:');
         $tip = null;
         if (!is_dir($relay) || [] === array_diff(scandir($relay) ?: [], ['.', '..'])) {
-            $this->ok('absent ou vide : il sera créé au premier « mergit:merge »');
+            $this->io->ok('absent ou vide : il sera créé au premier « mergit:merge »');
         } elseif ("true\n." !== trim(str_replace("\r", '', $this->runner->run(['rev-parse', '--is-bare-repository', '--git-dir'], $relay)->getOutput()))) {
             $this->fail("MERGIT_RELAY_DIR désigne un dossier qui n'est pas un relais (dépôt git bare) : {$relay}");
 
@@ -184,25 +198,25 @@ final class GitCheckCommand extends AbstractGitCommand
         } else {
             $main = $this->runner->run(['rev-parse', '--verify', '--quiet', 'refs/heads/main'], $relay);
             $tip  = $main->isSuccessful() ? trim($main->getOutput()) : null;
-            $this->ok(null === $tip ? 'présent, aucune livraison encore' : 'dernière livraison ' . $this->describe($tip, $relay));
+            $this->io->ok(null === $tip ? 'présent, aucune livraison encore' : 'dernière livraison ' . $this->describe($tip, $relay));
         }
 
-        $this->doSomethingTitle('Historique:');
+        $this->io->stepTitle('Historique:');
         $head = $this->runner->run(['rev-parse', '--verify', '--quiet', 'HEAD'], $source);
         if (!file_exists("{$source}/.git") || !$head->isSuccessful()) {
             // Projet sans git : « mergit:merge » crée le dépôt ; seul un projet qui en avait un perd le garde-fou.
             $check = null === $tip ? SourceCheck::FirstDelivery : $this->delivery->checkSource($source, $tip, $relay);
             if (SourceCheck::NoHistory === $check) {
-                $this->warn("pas d'historique git, alors que la dernière livraison en avait : le garde-fou Source-HEAD ne pourra pas vérifier l'archive");
+                $this->io->warn("pas d'historique git, alors que la dernière livraison en avait : le garde-fou Source-HEAD ne pourra pas vérifier l'archive");
             } else {
-                $this->ok('projet sans historique git : « mergit:merge » créera le dépôt ; garde-fou Source-HEAD sans objet');
+                $this->io->ok('projet sans historique git : « mergit:merge » créera le dépôt ; garde-fou Source-HEAD sans objet');
             }
 
             return;
         }
-        $this->ok('historique présent, HEAD ' . $this->describe(trim($head->getOutput()), $source));
+        $this->io->ok('historique présent, HEAD ' . $this->describe(trim($head->getOutput()), $source));
 
-        $this->ok(match ($this->delivery->checkSource($source, $tip, $relay)) {
+        $this->io->ok(match ($this->delivery->checkSource($source, $tip, $relay)) {
             SourceCheck::Verified      => "garde-fou Source-HEAD : l'archive contient la dernière livraison",
             SourceCheck::FirstDelivery => 'garde-fou Source-HEAD : rien à vérifier (première livraison)',
             SourceCheck::NoTrailer     => 'garde-fou Source-HEAD : rien à vérifier, projet livré sans historique git',
@@ -219,76 +233,73 @@ final class GitCheckCommand extends AbstractGitCommand
      */
     private function checkProd(string $prod, ?string $source): void
     {
-        $this->doSomethingTitle('Prod:');
+        $this->io->stepTitle('Prod:');
         if (!is_dir($prod)) {
-            $this->warn("nouvelle prod : le dossier n'existe pas, « mergit:merge » le créera après confirmation. Vérifiez le chemin.");
+            $this->io->warn("nouvelle prod : le dossier n'existe pas, « mergit:merge » le créera après confirmation. Vérifiez le chemin.");
 
             return;
         }
         if ([] === array_diff(scandir($prod) ?: [], ['.', '..'])) {
-            $this->ok('nouvelle prod : dossier vide, rempli par clone au premier « mergit:merge »');
+            $this->io->ok('nouvelle prod : dossier vide, rempli par clone au premier « mergit:merge »');
 
             return;
         }
         $head = $this->runner->run(['rev-parse', '--verify', '--quiet', 'HEAD'], $prod);
         if (!file_exists("{$prod}/.git") || !$head->isSuccessful()) {
-            $this->ok('prod en service sans historique git : son état sera photographié (« Baseline prod ») au premier « mergit:merge »');
+            $this->io->ok('prod en service sans historique git : son état sera photographié (« Baseline prod ») au premier « mergit:merge »');
 
             return;
         }
 
-        $this->ok('prod en service, dernier commit ' . $this->describe(trim($head->getOutput()), $prod));
+        $this->io->ok('prod en service, dernier commit ' . $this->describe(trim($head->getOutput()), $prod));
         if ($this->merger->mergeInProgress($prod)) {
             $this->fail('une fusion attend ses arbitrages dans la prod : bouclez-la (mergit:audit) ou abandonnez-la (mergit:merge --abort).');
         } elseif ('' !== $this->runner->mustRun(['status', '--porcelain'], $prod, 'Lecture de la prod impossible.')) {
-            $this->warn('modifications non commitées : elles seront commitées (« Delta prod ») au prochain « mergit:merge »');
+            $this->io->warn('modifications non commitées : elles seront commitées (« Delta prod ») au prochain « mergit:merge »');
         }
 
         $relay = $this->context->relayDir();
         $url   = $this->runner->run(['remote', 'get-url', $this->context->remoteName()], $prod);
         if (null !== $source && null !== $relay && $url->isSuccessful() && self::samePath(trim($url->getOutput()), $relay)) {
-            $this->ok('remote « ' . $this->context->remoteName() . ' » aligné sur MERGIT_RELAY_DIR');
+            $this->io->ok('remote « ' . $this->context->remoteName() . ' » aligné sur MERGIT_RELAY_DIR');
         } elseif (null !== $source && null !== $relay) {
-            $this->warn('remote « ' . $this->context->remoteName() . ' » absent ou différent de MERGIT_RELAY_DIR : il sera réaligné au prochain « mergit:merge »');
+            $this->io->warn('remote « ' . $this->context->remoteName() . ' » absent ou différent de MERGIT_RELAY_DIR : il sera réaligné au prochain « mergit:merge »');
         }
 
-        $this->doSomethingTitle('Dépendances:');
+        $this->io->stepTitle('Dépendances:');
         $plans = $this->dependencies->plan($prod, 'HEAD', $source);
         if ([] === $plans) {
-            $this->ok('aucun dossier de dépendances (' . Dependency::folders() . ')');
+            $this->io->ok('aucun dossier de dépendances (' . Dependency::folders() . ')');
         }
         foreach ($plans as $plan) {
             $dir = $plan->dependency->value . '/';
             if (null === $plan->wanted) {
-                $this->ok("{$dir} : {$plan->dependency->lockFile()} n'est pas versionné, rien à suivre");
+                $this->io->ok("{$dir} : {$plan->dependency->lockFile()} n'est pas versionné, rien à suivre");
             } elseif ($plan->isUpToDate()) {
-                $this->ok("{$dir} : à jour");
+                $this->io->ok("{$dir} : à jour");
             } elseif ($plan->isAvailable()) {
-                $this->warn("{$dir} : pas à la version qu'attend le code, la copie sera proposée au prochain « mergit:merge »");
+                $this->io->warn("{$dir} : pas à la version qu'attend le code, la copie sera proposée au prochain « mergit:merge »");
             } else {
-                $this->warn("{$dir} : pas à la version qu'attend le code, et aucune copie disponible (ni dans le dossier décompressé, ni dans les archives)");
+                $this->io->warn("{$dir} : pas à la version qu'attend le code, et aucune copie disponible (ni dans le dossier décompressé, ni dans les archives)");
             }
         }
         $archives = glob("{$prod}/" . DependencyStore::STORE_DIR . '/*.zip') ?: [];
         if ([] !== $archives) {
             $size = array_sum(array_map(static fn (string $file): int => (int) filesize($file), $archives));
-            $this->ok(\count($archives) . ' archive(s) dans ' . DependencyStore::STORE_DIR . ', ' . round($size / 1048576, 1) . ' Mo');
+            $this->io->ok(\count($archives) . ' archive(s) dans ' . DependencyStore::STORE_DIR . ', ' . round($size / 1048576, 1) . ' Mo');
         }
 
         if ($this->console->isAvailable($prod)) {
-            $this->ok('bin/console de la prod utilisable (asset-map:compile, cache:clear)');
+            $this->io->ok('bin/console de la prod utilisable (asset-map:compile, cache:clear)');
         } else {
-            $this->warn('bin/console ou vendor/ absent de la prod : asset-map:compile et cache:clear ne pourront pas y être lancés');
+            $this->io->warn('bin/console ou vendor/ absent de la prod : asset-map:compile et cache:clear ne pourront pas y être lancés');
         }
     }
-
-    /** Signale un point d'attention, qui n'empêche pas de déployer. */
-    private function warn(string $message): void { $this->io?->writeln("  <comment>!</comment> {$message}"); }
 
     /** Signale un point bloquant et le retient pour le récapitulatif. */
     private function fail(string $message): void
     {
-        $this->io?->writeln('  <error>✗</error> ' . str_replace("\n", "\n    ", $message));
+        $this->io->failure($message);
         $this->problems[] = $message;
     }
 
