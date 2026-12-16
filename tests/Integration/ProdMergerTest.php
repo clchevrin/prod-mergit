@@ -137,6 +137,46 @@ final class ProdMergerTest extends GitWorkspaceTestCase
         self::assertSame('', $this->gitOutput(['status', '--porcelain'], $this->prod));
     }
 
+    public function testAFileWhoseLineEndingsAloneDifferIsNotAServerChange(): void
+    {
+        // Prod Windows (autocrlf) : git a extrait le fichier en « \r\n », cache:clear le réécrit en « \n ».
+        $this->deliver();
+        $this->installProd();
+        $this->git(['config', 'core.autocrlf', 'true'], $this->prod);
+        $this->filesystem->remove($this->prod . '/src/App.php');
+        $this->git(['checkout', '--', 'src/App.php'], $this->prod);
+        self::assertSame("v1\r\n", file_get_contents($this->prod . '/src/App.php'));
+        $this->writeFile($this->prod, 'src/App.php', "v1\n");
+        self::assertSame('M src/App.php', $this->gitOutput(['status', '--porcelain'], $this->prod), 'git status, lui, le croit modifié.');
+        $merger = $this->merger();
+
+        self::assertFalse($merger->hasLocalChanges($this->prod));
+        self::assertNull($merger->recordLocalChanges($this->prod), 'Rien à commiter : pas de « Delta prod », et pas d’échec.');
+
+        // La livraison suivante modifie ce même fichier : la fusion ne doit pas le croire modifié sur le serveur.
+        $this->writeFile($this->source, 'src/App.php', "v2\n");
+        $this->commitAll($this->source, 'v2 en dév');
+        $merger->merge($this->prod, 'demo', $this->deliver()->sha, false, 'Déploiement');
+        $merger->finalize($this->prod);
+        self::assertSame("v2\n", self::text($this->prod . '/src/App.php'));
+    }
+
+    public function testLocalChangesCountUntrackedFilesOnlyWhenAsked(): void
+    {
+        $this->deliver();
+        $this->installProd();
+        $merger = $this->merger();
+        $this->filesystem->mkdir($this->prod . '/public/vide');
+        self::assertFalse($merger->hasLocalChanges($this->prod), 'Un dossier vide n’est rien pour git.');
+
+        $this->writeFile($this->prod, 'public/documents/arrete.pdf', 'pdf');
+        self::assertTrue($merger->hasLocalChanges($this->prod));
+        self::assertFalse($merger->hasLocalChanges($this->prod, untracked: false));
+
+        $this->writeFile($this->prod, 'src/App.php', "corrigé à chaud\n");
+        self::assertTrue($merger->hasLocalChanges($this->prod, untracked: false));
+    }
+
     // -------------------------------------------------------------------------
     //  Fusion
     // -------------------------------------------------------------------------

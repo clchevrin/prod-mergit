@@ -188,7 +188,13 @@ final class GitCheckCommand extends AbstractGitCommand
         }
 
         $this->io->stepTitle('Relais:');
-        $tip = null;
+        $tip    = null;
+        $damage = $this->delivery->relayDamage($relay);
+        if (null !== $damage) {
+            $this->fail($damage);
+
+            return;
+        }
         if (!is_dir($relay) || [] === array_diff(scandir($relay) ?: [], ['.', '..'])) {
             $this->io->ok('absent ou vide : il sera créé au premier « mergit:merge »');
         } elseif ("true\n." !== trim(str_replace("\r", '', $this->runner->run(['rev-parse', '--is-bare-repository', '--git-dir'], $relay)->getOutput()))) {
@@ -202,6 +208,12 @@ final class GitCheckCommand extends AbstractGitCommand
         }
 
         $this->io->stepTitle('Historique:');
+        $damage = file_exists("{$source}/.git") ? $this->runner->damage($source) : null;
+        if (null !== $damage) {
+            $this->fail("le .git de ce dossier est abîmé ({$damage}) : supprimez-le, « mergit:merge » en recréera un");
+
+            return;
+        }
         $head = $this->runner->run(['rev-parse', '--verify', '--quiet', 'HEAD'], $source);
         if (!file_exists("{$source}/.git") || !$head->isSuccessful()) {
             // Projet sans git : « mergit:merge » crée le dépôt ; seul un projet qui en avait un perd le garde-fou.
@@ -216,7 +228,13 @@ final class GitCheckCommand extends AbstractGitCommand
         }
         $this->io->ok('historique présent, HEAD ' . $this->describe(trim($head->getOutput()), $source));
 
-        $this->io->ok(match ($this->delivery->checkSource($source, $tip, $relay)) {
+        $check = $this->delivery->checkSource($source, $tip, $relay);
+        if (SourceCheck::Unknown === $check) {
+            $this->io->warn("garde-fou Source-HEAD : cet historique git ne connaît pas la dernière livraison (.git recréé, ou poste en retard), « mergit:merge » posera la question");
+
+            return;
+        }
+        $this->io->ok(match ($check) {
             SourceCheck::Verified      => "garde-fou Source-HEAD : l'archive contient la dernière livraison",
             SourceCheck::FirstDelivery => 'garde-fou Source-HEAD : rien à vérifier (première livraison)',
             SourceCheck::NoTrailer     => 'garde-fou Source-HEAD : rien à vérifier, projet livré sans historique git',
@@ -244,6 +262,12 @@ final class GitCheckCommand extends AbstractGitCommand
 
             return;
         }
+        $damage = $this->merger->damage($prod);
+        if (null !== $damage) {
+            $this->fail($damage);
+
+            return;
+        }
         $head = $this->runner->run(['rev-parse', '--verify', '--quiet', 'HEAD'], $prod);
         if (!file_exists("{$prod}/.git") || !$head->isSuccessful()) {
             $this->io->ok('prod en service sans historique git : son état sera photographié (« Baseline prod ») au premier « mergit:merge »');
@@ -252,10 +276,19 @@ final class GitCheckCommand extends AbstractGitCommand
         }
 
         $this->io->ok('prod en service, dernier commit ' . $this->describe(trim($head->getOutput()), $prod));
+        if (file_exists("{$prod}/.git/index.lock")) {
+            $this->fail("une commande git interrompue a laissé un verrou. Si aucune autre commande n'est en cours, supprimez :\n{$prod}/.git/index.lock");
+        }
         if ($this->merger->mergeInProgress($prod)) {
             $this->fail('une fusion attend ses arbitrages dans la prod : bouclez-la (mergit:audit) ou abandonnez-la (mergit:merge --abort).');
-        } elseif ('' !== $this->runner->mustRun(['status', '--porcelain'], $prod, 'Lecture de la prod impossible.')) {
+        } elseif ($this->merger->hasLocalChanges($prod)) {
             $this->io->warn('modifications non commitées : elles seront commitées (« Delta prod ») au prochain « mergit:merge »');
+        }
+
+        $missing = $this->merger->missingFiles($prod);
+        if ([] !== $missing) {
+            $this->io->warn(\count($missing) . ' fichier(s) de la dernière livraison effacé(s) sur le serveur, « mergit:merge » proposera de les remettre :');
+            $this->io->shortListing(array_map(OutputFormatter::escape(...), $missing));
         }
 
         $relay = $this->context->relayDir();

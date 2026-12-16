@@ -69,6 +69,32 @@ final class MergitSettingsTest extends TestCase
         yield 'sous-dossier protégé'  => ['vendor/symfony', 'recouvre vendor/'];
         yield 'parent d’un protégé'   => ['assets', 'recouvre assets/vendor/'];
         yield 'npm'                   => ['node_modules', 'recouvre node_modules/'];
+        yield 'joker *'               => ['*.log', 'jokers'];
+        yield 'joker ?'               => ['var/log?', 'jokers'];
+    }
+
+    /** @return iterable<string, array{string, string}> */
+    public static function commands(): iterable
+    {
+        yield 'seule'                => [' app:reindex --force ', 'app:reindex --force'];
+        yield 'php bin/console'      => ['php bin/console app:reindex', 'app:reindex'];
+        yield 'bin\\console, casse'  => ['PHP bin\\console app:reindex', 'app:reindex'];
+        yield './bin/console'        => ['./bin/console app:reindex', 'app:reindex'];
+        yield 'console en argument'  => ['app:check bin/console', 'app:check bin/console'];
+    }
+
+    #[DataProvider('commands')]
+    public function testThePhpBinConsolePrefixIsRemoved(string $command, string $expected): void
+    {
+        self::assertSame($expected, MergitSettings::command($command));
+    }
+
+    public function testAPrefixWithoutCommandIsRefused(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('indiquez la commande à lancer');
+
+        MergitSettings::command('php bin/console');
     }
 
     public function testProtectedPathsFollowTheDependencies(): void

@@ -39,7 +39,6 @@ use Symfony\Component\Console\Formatter\OutputFormatter;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
-use Symfony\Component\Console\Style\SymfonyStyle;
 
 /**
  * Livre le dossier décompressé (B) dans la prod (D), en passant par le relais (C).
@@ -121,30 +120,30 @@ final class GitMergeCommand extends AbstractGitCommand
      */
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
-        $io     = $this->initIo($input, $output);
+        $this->initIo($input, $output);
         $dryRun = true === $input->getOption('dry-run');
         $abort  = true === $input->getOption('abort');
         $this->runner->useOutput($output);
-        $io->title($abort ? 'Abandon de la fusion en cours' : 'Livraison vers la prod' . ($dryRun ? ' — simulation' : ''));
+        $this->io->title($abort ? 'Abandon de la fusion en cours' : 'Livraison vers la prod' . ($dryRun ? ' — simulation' : ''));
 
         try {
-            $this->ok('git ' . $this->runner->ensureSupported());
+            $this->io->ok('git ' . $this->runner->ensureSupported());
         } catch (GitUnavailableException $e) {
-            $io->error($e->getMessage());
+            $this->io->error($e->getMessage());
 
             return Command::FAILURE;
         }
 
         if ($abort && $dryRun) {
-            $io->error('« --abort » et « --dry-run » ne se combinent pas.');
+            $this->io->error('« --abort » et « --dry-run » ne se combinent pas.');
 
             return Command::FAILURE;
         }
 
         try {
-            return $abort ? $this->abort($input, $io) : $this->deliverToProd($input, $io, $dryRun);
+            return $abort ? $this->abort() : $this->deliverToProd($input, $dryRun);
         } catch (DeploymentException $e) {
-            $io->error($e->getMessage());
+            $this->io->error($e->getMessage());
 
             return Command::FAILURE;
         }
@@ -155,7 +154,7 @@ final class GitMergeCommand extends AbstractGitCommand
      *
      * @throws DeploymentException
      */
-    private function deliverToProd(InputInterface $input, SymfonyStyle $io, bool $dryRun): int
+    private function deliverToProd(InputInterface $input, bool $dryRun): int
     {
         // --- Étape 1 : contrôles ------------------------------------------------
         $relay   = $this->context->relayDir();
@@ -166,12 +165,12 @@ final class GitMergeCommand extends AbstractGitCommand
         $message = \is_string($message) ? $message : null;
 
         if (null === $relay) {
-            $io->error("MERGIT_RELAY_DIR est absente : renseignez dans le .env.local de ce dossier le chemin du relais (dépôt bare).");
+            $this->io->error("MERGIT_RELAY_DIR est absente : renseignez dans le .env.local de ce dossier le chemin du relais (dépôt bare).");
 
             return Command::FAILURE;
         }
         if ($this->context->targetIsProject()) {
-            $io->error(
+            $this->io->error(
                 "MERGIT_TARGET_DIR est absente ou désigne ce dossier même.\n\n"
                 . "« mergit:merge » se lance depuis le dossier décompressé et livre dans la prod : renseignez\n"
                 . 'MERGIT_TARGET_DIR (chemin de la prod) dans le .env.local de ce dossier.',
@@ -179,8 +178,14 @@ final class GitMergeCommand extends AbstractGitCommand
 
             return Command::FAILURE;
         }
+        $damage = $this->merger->damage($target);
+        if (null !== $damage) {
+            $this->io->error($damage);
+
+            return Command::FAILURE;
+        }
         if ($this->merger->mergeInProgress($target)) {
-            $io->error(
+            $this->io->error(
                 "Une fusion est déjà en cours dans la prod :\n  {$target}\n\n"
                 . "Terminez-la (php bin/console mergit:audit) ou abandonnez-la (php bin/console mergit:merge --abort)\n"
                 . "avant d'en lancer une autre.",
@@ -191,50 +196,73 @@ final class GitMergeCommand extends AbstractGitCommand
         // Le .gitignore de B décide de ce qui est livré : une dépendance non ignorée partirait dans le relais.
         $unignored = $this->ignore->unignoredDependencies($source);
         if ([] !== $unignored) {
-            $io->error(IgnoreChecker::explain($unignored));
+            $this->io->error(IgnoreChecker::explain($unignored));
 
             return Command::FAILURE;
         }
 
-        $this->ioMap(['dossier décompressé' => $source, 'relais' => $relay, 'prod' => $target, 'remote' => $remote]);
-        $io->newLine();
+        $this->io->map(['dossier décompressé' => $source, 'relais' => $relay, 'prod' => $target, 'remote' => $remote]);
+        $this->io->newLine();
 
         // --- Étapes 2 à 4 : préparation, garde-fou, livraison sur la référence temporaire --
-        $delivery = $this->deliver($source, $relay, $remote, $message);
+        $delivery = $this->deliver($source, $target, $relay, $remote, $message, $dryRun);
+        if (null === $delivery) {
+            $this->io->note("Livraison abandonnée : rien n'a été appliqué, ni sur le relais ni en prod.");
+
+            return Command::SUCCESS;
+        }
 
         // La référence temporaire est retirée quoi qu'il arrive : elle ne doit pas traîner sur le relais.
         try {
             // --- Étape 5 : simulation et rapport ---------------------------------
-            $simulation = $this->step(
+            $simulation = $this->io->step(
                 'Simulation de la fusion dans la prod:',
                 fn (): Simulation => $this->simulator->simulate($target, $remote, $relay, $delivery->sha),
                 static fn (): string => 'terminée — aucun fichier de la prod modifié',
             );
             $this->report($simulation, $target);
 
-            if ($simulation->isNoop()) {
-                $io->success("La prod est déjà à l'état de cette livraison : la fusion n'aurait aucun effet.");
+            // Mêmes fichiers, mais .git de la prod supprimé : sans fusion, elle resterait sans commit, et les commandes suivantes
+            // ne sauraient ni lire la version de ses dépendances, ni la reconnaître comme une prod, ni revenir en arrière.
+            $relink = $simulation->isNoop() && ProdState::WithoutHistory === $simulation->prodState;
+            if ($relink) {
+                $this->io->note(
+                    "Les fichiers de la prod sont ceux de cette livraison, mais son historique git a disparu.\n"
+                    . 'La fusion ne changera aucun fichier : elle recrée cet historique, dont dépendent le rollback et les livraisons suivantes.',
+                );
+            }
+            $missing = \count($simulation->missing);
+            if ($simulation->isNoop() && !$relink && 0 !== $missing && !$dryRun && $this->io->confirm("Remettre les {$missing} fichier(s) absent(s) de la prod ?")) {
+                $this->recordServerChanges($target);
+                $this->restore($target, $delivery, $simulation);
+                $this->io->success("Prod complétée :\n{$target}");
+
+                return $this->finish($target, $source, 'HEAD^1');
+            }
+            if ($simulation->isNoop() && !$relink) {
+                $this->io->success("La prod est déjà à l'état de cette livraison : la fusion n'aurait aucun effet.");
 
                 // Code à jour : seules les dépendances restées en retard sont proposées (assets et cache s'il y a eu copie).
-                return $dryRun ? Command::SUCCESS : $this->finish($input, $target, $source, null, codeChanged: false);
+                return $dryRun ? Command::SUCCESS : $this->finish($target, $source, null, codeChanged: false);
             }
             if ($dryRun) {
-                $io->success("Simulation terminée : rien n'a été fusionné, et la référence temporaire du relais a été retirée.");
+                $this->io->success("Simulation terminée : rien n'a été fusionné, et la référence temporaire du relais a été retirée.");
 
                 return Command::SUCCESS;
             }
 
             // --- Étape 6 : confirmations ------------------------------------------
-            if (!$this->confirm($input, "Lancer la fusion dans {$target} ?")) {
-                $io->note("Fusion non lancée : rien n'a été appliqué, ni sur le relais ni en prod.");
+            if (!$this->io->confirm("Lancer la fusion dans {$target} ?")) {
+                $this->io->note("Fusion non lancée : rien n'a été appliqué, ni sur le relais ni en prod.");
 
                 return Command::SUCCESS;
             }
             $deletions      = \count($simulation->deleted);
-            $applyDeletions = 0 === $deletions || $this->confirm($input, "Appliquer les {$deletions} suppression(s) ? Sinon, ces fichiers restent en prod.");
+            $applyDeletions = 0 === $deletions || $this->io->confirm("Appliquer les {$deletions} suppression(s) ? Sinon, ces fichiers restent en prod.");
+            $restoreMissing = 0 !== $missing && $this->io->confirm("Remettre les {$missing} fichier(s) absent(s) de la prod ?");
 
             // --- Étapes 7 et 8 : relais, puis prod --------------------------------
-            $this->step(
+            $this->io->step(
                 'Livraison sur le relais:',
                 function () use ($source, $remote, $delivery): bool {
                     $this->delivery->promote($source, $remote, $delivery);
@@ -244,7 +272,7 @@ final class GitMergeCommand extends AbstractGitCommand
                 static fn (bool $pushed): string => $pushed ? 'placée sur main' : 'déjà sur main (rien de nouveau depuis la dernière livraison)',
             );
 
-            return $this->apply($input, $io, $source, $target, $remote, $relay, $delivery, $simulation, $applyDeletions, $message);
+            return $this->apply($source, $target, $remote, $relay, $delivery, $simulation, $applyDeletions, $restoreMissing, $message);
         } finally {
             $this->delivery->dropPreview($relay);
         }
@@ -253,27 +281,30 @@ final class GitMergeCommand extends AbstractGitCommand
     /**
      * Étapes 2 à 4 : prépare B et le relais, applique le garde-fou, construit et dépose la livraison.
      *
+     * @return Delivery|null Null si la livraison a été refusée, B ne connaissant pas la précédente.
+     *
      * @throws DeploymentException
      */
-    private function deliver(string $source, string $relay, string $remote, ?string $message): Delivery
+    private function deliver(string $source, string $target, string $relay, string $remote, ?string $message, bool $dryRun): ?Delivery
     {
-        $this->step(
+        $this->io->step(
             'Dépôt du dossier décompressé:',
             fn (): bool => $this->delivery->prepareSource($source),
             static fn (bool $created): string => $created ? 'créé (archive sans .git)' : 'présent',
         );
-        $this->step(
+        $this->io->step(
             'Relais:',
-            fn (): bool => $this->delivery->prepareRelay($relay),
-            static fn (bool $created): string => $created ? 'créé (dépôt bare, branche main)' : 'présent',
+            fn (): array => ['created' => $this->delivery->prepareRelay($relay), 'restored' => $this->merger->restoreRelay($target, $relay)],
+            static fn (array $relay): string => ($relay['created'] ? 'créé (dépôt bare, branche main)' : 'présent')
+                . (null === $relay['restored'] ? '' : ' — il n’avait plus de livraison, la dernière a été reprise de la prod (' . substr($relay['restored'], 0, 7) . ')'),
         );
-        $tip = $this->step(
+        $tip = $this->io->step(
             'Dernière livraison:',
             fn (): ?string => $this->delivery->fetchRelayTip($source, $remote, $relay),
             fn (?string $tip): string => null === $tip ? 'aucune — premier envoi sur ce relais' : $this->describe($tip, $source),
         );
 
-        $check = $this->step(
+        $check = $this->io->step(
             'Garde-fou Source-HEAD:',
             fn (): SourceCheck => $this->delivery->checkSource($source, $tip),
             static fn (SourceCheck $check): string => match ($check) {
@@ -281,16 +312,28 @@ final class GitMergeCommand extends AbstractGitCommand
                 SourceCheck::FirstDelivery => 'rien à vérifier (première livraison)',
                 SourceCheck::NoTrailer     => 'rien à vérifier : projet livré sans historique git',
                 SourceCheck::NoHistory     => 'vérification impossible',
+                SourceCheck::Unknown       => 'cet historique git ne connaît pas la dernière livraison',
             },
         );
+        if (SourceCheck::Unknown === $check) {
+            $this->io->warning(
+                "L'historique git de ce dossier ne contient pas le commit de la dernière livraison. Deux explications possibles :\n"
+                . " - le .git du projet a été recréé : vous pouvez livrer ;\n"
+                . " - l'archive vient d'un poste qui n'a pas récupéré la dernière livraison : livrer annulerait ses changements.\n"
+                . 'Dans le doute, répondez non et comparez avec « mergit:merge --dry-run ».',
+            );
+            if (!$dryRun && !$this->io->confirm('Livrer quand même ?')) {
+                return null;
+            }
+        }
         if (SourceCheck::NoHistory === $check) {
-            $this->io?->warning(
+            $this->io->warning(
                 "Ce dossier n'a pas d'historique git (archive sans .git ?) : impossible de vérifier qu'il contient la\n"
                 . 'dernière livraison. Relisez attentivement les suppressions et modifications ci-dessous.',
             );
         }
 
-        return $this->step(
+        return $this->io->step(
             'Commit de livraison:',
             function () use ($source, $remote, $tip, $message): Delivery {
                 $delivery = $this->delivery->build($source, $tip, $message);
@@ -312,8 +355,6 @@ final class GitMergeCommand extends AbstractGitCommand
      * @throws DeploymentException
      */
     private function apply(
-        InputInterface $input,
-        SymfonyStyle $io,
         string $source,
         string $target,
         string $remote,
@@ -321,34 +362,42 @@ final class GitMergeCommand extends AbstractGitCommand
         Delivery $delivery,
         Simulation $simulation,
         bool $applyDeletions,
+        bool $restoreMissing,
         ?string $message,
     ): int {
         if ($simulation->prodState->isNew()) {
-            $this->step(
+            $this->io->step(
                 'Installation de la prod:',
                 fn (): int => $this->merger->install($target, $remote, $relay),
                 static fn (int $files): string => "clone du relais, {$files} fichier(s) déposé(s)",
             );
-            $io->success("Nouvelle prod installée à partir du relais :\n{$target}");
+            $this->io->success("Nouvelle prod installée à partir du relais :\n{$target}");
 
-            return $this->finish($input, $target, $source, null);
+            return $this->finish($target, $source, null);
         }
 
         if (ProdState::WithoutHistory === $simulation->prodState) {
-            $this->step(
+            $this->io->step(
                 'Commit de référence:',
                 fn (): string => $this->merger->recordBaseline($target, $remote, $relay),
                 static fn (string $sha): string => '« Baseline prod » ' . substr($sha, 0, 7) . ' — l’existant est photographié, rien n’est écrasé',
             );
         } else {
-            $this->step(
-                'Modifications faites sur le serveur:',
-                fn (): ?string => $this->merger->recordLocalChanges($target),
-                static fn (?string $sha): string => null === $sha ? 'aucune' : 'commitées (« Delta prod » ' . substr($sha, 0, 7) . ')',
-            );
+            $this->recordServerChanges($target);
         }
 
-        $this->step(
+        if ($restoreMissing) {
+            $this->restore($target, $delivery, $simulation);
+        }
+
+        // Historique repris de la livraison même que l'on déploie : la prod la contient déjà, git n'aurait rien à fusionner.
+        if ($this->merger->contains($target, $delivery->sha)) {
+            $this->io->success("Historique de la prod rétabli, aucune autre modification :\n{$target}");
+
+            return $this->finish($target, $source, null, codeChanged: $restoreMissing);
+        }
+
+        $this->io->step(
             'Fusion:',
             function () use ($target, $remote, $delivery, $simulation, $message): bool {
                 $text = ProdMerger::deploymentMessage($message, $delivery->sha, $delivery->sourceHead);
@@ -360,7 +409,7 @@ final class GitMergeCommand extends AbstractGitCommand
         );
 
         if (!$applyDeletions) {
-            $this->step(
+            $this->io->step(
                 'Suppressions refusées:',
                 fn (): array => $this->merger->keepDeletedFiles($target),
                 static fn (array $kept): string => \count($kept) . ' fichier(s) conservé(s) en prod',
@@ -370,7 +419,7 @@ final class GitMergeCommand extends AbstractGitCommand
         $conflicts = $this->inspector->inspect($target);
         if (!$conflicts->isSettled()) {
             // L'audit lancé depuis la prod ne sait pas où est ce dossier : il trouvera les dépendances dans .mergit/deps.
-            $this->step(
+            $this->io->step(
                 'Dépendances de la livraison, pour l’audit:',
                 fn (): array => $this->dependencies->stage($target, $delivery->sha, $source),
                 static fn (array $staged): string => [] === $staged
@@ -378,11 +427,11 @@ final class GitMergeCommand extends AbstractGitCommand
                     : implode(', ', $staged) . ' archivé(s) dans ' . DependencyStore::STORE_DIR . ' — rien de remplacé en prod',
             );
 
-            $io->warning("La fusion attend des arbitrages : {$conflicts->pendingCount()} fichier(s) en conflit.");
-            $io->listing($this->truncate($this->conflictLines($conflicts, clickable: true)));
-            $io->writeln([
-                'Arbitrez les marqueurs dans les fichiers ci-dessus, puis lancez, depuis la prod ou depuis ce dossier :',
-                '  <comment>php bin/console mergit:audit</comment>',
+            $this->io->warning("La fusion attend des arbitrages : {$conflicts->pendingCount()} fichier(s) en conflit.");
+            $this->io->shortListing($this->io->conflictLines($conflicts, clickable: true));
+            $this->io->writeln('Arbitrez les marqueurs dans les fichiers ci-dessus, puis lancez, depuis la prod ou depuis ce dossier :');
+            $this->io->commands(['php bin/console mergit:audit' => '']);
+            $this->io->writeln([
                 'Si « php bin/console » ne démarre plus dans la prod (marqueur dans un fichier chargé au démarrage,',
                 'comme src/Kernel.php), lancez-le depuis ce dossier.',
                 "L'audit liste ce qui reste, pose les questions pour les suppressions et les binaires, puis boucle la",
@@ -390,19 +439,39 @@ final class GitMergeCommand extends AbstractGitCommand
                 'commandes post_deploy.',
                 'Pour tout abandonner : <comment>php bin/console mergit:merge --abort</comment>',
             ]);
-            $io->newLine();
+            $this->io->newLine();
 
             return Command::SUCCESS;
         }
 
-        $this->step(
+        $this->io->step(
             'Commit de déploiement:',
             fn (): string => $this->merger->finalize($target),
             fn (string $sha): string => $this->describe($sha, $target),
         );
-        $io->success("Prod à jour :\n{$target}");
+        $this->io->success("Prod à jour :\n{$target}");
 
-        return $this->finish($input, $target, $source, 'HEAD^1');
+        return $this->finish($target, $source, 'HEAD^1');
+    }
+
+    /** @throws DeploymentException */
+    private function recordServerChanges(string $target): void
+    {
+        $this->io->step(
+            'Modifications faites sur le serveur:',
+            fn (): ?string => $this->merger->recordLocalChanges($target),
+            static fn (?string $sha): string => null === $sha ? 'aucune' : 'commitées (« Delta prod » ' . substr($sha, 0, 7) . ')',
+        );
+    }
+
+    /** @throws DeploymentException */
+    private function restore(string $target, Delivery $delivery, Simulation $simulation): void
+    {
+        $this->io->step(
+            'Fichiers absents:',
+            fn (): string => $this->merger->restoreFiles($target, $delivery->sha, $simulation->missing),
+            static fn (string $sha): string => \count($simulation->missing) . ' fichier(s) remis en place (' . substr($sha, 0, 7) . ')',
+        );
     }
 
     /**
@@ -414,14 +483,14 @@ final class GitMergeCommand extends AbstractGitCommand
      *
      * @throws DeploymentException
      */
-    private function finish(InputInterface $input, string $target, string $source, ?string $before, bool $codeChanged = true): int
+    private function finish(string $target, string $source, ?string $before, bool $codeChanged = true): int
     {
-        $copied = $this->offerDependencies($input, $this->dependencies, $target, $source, $before);
+        $copied = $this->offerDependencies($this->dependencies, $target, $source, $before);
         if (!$codeChanged && !$copied) {
             return Command::SUCCESS;
         }
 
-        return $this->offerAssetsAndCache($input, $this->console, $target, $before, $this->settings->postDeploy) ? Command::SUCCESS : Command::FAILURE;
+        return $this->offerAssetsAndCache($this->console, $target, $before, $this->settings->postDeploy) ? Command::SUCCESS : Command::FAILURE;
     }
 
     /**
@@ -431,41 +500,47 @@ final class GitMergeCommand extends AbstractGitCommand
      *
      * @throws DeploymentException
      */
-    private function abort(InputInterface $input, SymfonyStyle $io): int
+    private function abort(): int
     {
         $target = $this->context->targetDir();
-        $this->ioMap(['prod' => $target]);
-        $io->newLine();
+        $this->io->map(['prod' => $target]);
+        $this->io->newLine();
 
+        $damage = $this->merger->damage($target);
+        if (null !== $damage) {
+            $this->io->error($damage);
+
+            return Command::FAILURE;
+        }
         if ($this->context->targetIsProject() && !$this->merger->isProd($target)) {
-            $io->error(self::NOT_A_PROD);
+            $this->io->error(self::NOT_A_PROD);
 
             return Command::FAILURE;
         }
         if (!$this->merger->mergeInProgress($target)) {
-            $io->success('Aucune fusion en cours dans la prod : rien à abandonner.');
+            $this->io->success('Aucune fusion en cours dans la prod : rien à abandonner.');
 
             return Command::SUCCESS;
         }
 
         $conflicts = $this->inspector->inspect($target);
         $files     = [
-            ...$this->conflictLines($conflicts, clickable: true),
+            ...$this->io->conflictLines($conflicts, clickable: true),
             ...array_map(static fn (string $path): string => OutputFormatter::escape($path) . ' — arbitré à la main, pas encore commité', $conflicts->resolved),
         ];
         if ([] !== $files) {
-            $this->doSomethingTitle("Fichiers de la fusion, qui reviendront à leur état d'avant:");
-            $io->listing($this->truncate($files));
+            $this->io->stepTitle("Fichiers de la fusion, qui reviendront à leur état d'avant:");
+            $this->io->shortListing($files);
         }
-        $io->writeln("Les arbitrages déjà faits dans ces fichiers seront perdus. Le commit « Delta prod » éventuel est conservé.\n");
+        $this->io->writeln("Les arbitrages déjà faits dans ces fichiers seront perdus. Le commit « Delta prod » éventuel est conservé.\n");
 
-        if (!$this->confirm($input, 'Abandonner la fusion en cours ?')) {
-            $io->note("Rien n'a été abandonné : la fusion attend toujours ses arbitrages (php bin/console mergit:audit).");
+        if (!$this->io->confirm('Abandonner la fusion en cours ?')) {
+            $this->io->note("Rien n'a été abandonné : la fusion attend toujours ses arbitrages (php bin/console mergit:audit).");
 
             return Command::SUCCESS;
         }
 
-        $this->step(
+        $this->io->step(
             'Abandon:',
             function () use ($target): bool {
                 $this->merger->abort($target);
@@ -474,9 +549,9 @@ final class GitMergeCommand extends AbstractGitCommand
             },
             static fn (): string => 'fusion abandonnée',
         );
-        $io->success("La prod est revenue à son état d'avant la fusion.");
-        $io->writeln('La livraison reste sur le relais : relancer <comment>php bin/console mergit:merge</comment> la proposera de nouveau.');
-        $io->newLine();
+        $this->io->success("La prod est revenue à son état d'avant la fusion.");
+        $this->io->writeln('La livraison reste sur le relais : relancer <comment>php bin/console mergit:merge</comment> la proposera de nouveau.');
+        $this->io->newLine();
 
         return Command::SUCCESS;
     }
@@ -484,39 +559,52 @@ final class GitMergeCommand extends AbstractGitCommand
     /** Détaille ce que la fusion changerait en prod, à commencer par la nature de la prod. */
     private function report(Simulation $simulation, string $target): void
     {
-        $io = $this->io;
-        if (null === $io) {
-            return;
-        }
-
-        $io->newLine();
-        $this->doSomethingTitle('Prod ciblée:');
-        $io->writeln('   ' . $this->describeProd($simulation, $target));
-        $io->newLine();
+        $this->io->newLine();
+        $this->io->stepTitle('Prod ciblée:');
+        $this->io->detail($this->describeProd($simulation, $target));
+        $this->io->newLine();
 
         if ($simulation->repositoryCreated) {
-            $io->note("La prod n'avait pas de dépôt git : il vient d'être créé et relié au relais, sans aucun commit. Aucun fichier n'a été touché.");
+            $this->io->note("La prod n'avait pas de dépôt git : il vient d'être créé et relié au relais, sans aucun commit. Aucun fichier n'a été touché.");
         }
-        if ($simulation->unrelated) {
-            $io->note(
-                "Premier déploiement sur cette prod : elle n'a aucun historique commun avec le relais. Chaque fichier\n"
-                . 'présent des deux côtés avec un contenu différent sera en conflit, à arbitrer un par un.',
+        if ($simulation->unrelated && !$simulation->isNoop()) {
+            $this->io->note(
+                "Premier déploiement sur cette prod, ou .git supprimé : aucun historique commun avec le relais.\n"
+                . 'Chaque fichier présent des deux côtés avec un contenu différent sera en conflit, à arbitrer un par un.',
             );
         }
         if ($simulation->localChanges) {
-            $io->note(
+            $this->io->note(
                 "Des modifications non commitées de la prod sont prises en compte : à la fusion, elles seront\n"
                 . 'd’abord commitées (« Delta prod »).',
             );
         }
 
+        if (null !== $simulation->startingPoint) {
+            $this->io->note(
+                "Le .git de la prod a disparu, mais sa dernière livraison est connue : {$this->describe($simulation->startingPoint, $target)}.\n"
+                . 'L’historique en repart : ce qui a été modifié sur le serveur est reconnu comme d’habitude.',
+            );
+        }
+        if ([] !== $simulation->missing) {
+            $this->io->section('Absents de la prod');
+            $this->io->shortListing(array_map(OutputFormatter::escape(...), $simulation->missing));
+            $this->io->warning(
+                "Ces fichiers font partie de la livraison, mais ont été effacés sur le serveur. La fusion ne les remettra pas d'elle-même :\n"
+                . 'une question le proposera. Répondez non s’ils ont été retirés volontairement.',
+            );
+        }
+        if ([] !== $simulation->kept) {
+            $this->io->section('Modifiés sur le serveur, gardés tels quels');
+            $this->io->shortListing(array_map(OutputFormatter::escape(...), $simulation->kept));
+        }
         if ($simulation->isNoop()) {
             return;
         }
 
         $conflicts = $simulation->conflicts;
-        $this->doSomethingTitle('Ce que la fusion changerait en prod:');
-        $this->ioMap([
+        $this->io->stepTitle('Ce que la fusion changerait en prod:');
+        $this->io->map([
             'fichiers ajoutés   ' => (string) \count($simulation->added),
             'fichiers modifiés  ' => (string) \count($simulation->modified),
             'fichiers renommés  ' => (string) \count($simulation->renamed),
@@ -532,28 +620,28 @@ final class GitMergeCommand extends AbstractGitCommand
         $sections = ['Ajouts' => $simulation->added, 'Modifications' => $simulation->modified, 'Renommages' => $renamed];
         foreach ($sections as $title => $paths) {
             if ([] !== $paths) {
-                $io->section($title);
-                $io->listing($this->truncate(array_map(OutputFormatter::escape(...), $paths)));
+                $this->io->section($title);
+                $this->io->shortListing(array_map(OutputFormatter::escape(...), $paths));
             }
         }
 
         if ([] !== $simulation->deleted) {
-            $io->section('Suppressions');
-            $io->listing($this->truncate(array_map(OutputFormatter::escape(...), $simulation->deleted)));
-            $io->warning(
+            $this->io->section('Suppressions');
+            $this->io->shortListing(array_map(OutputFormatter::escape(...), $simulation->deleted));
+            $this->io->warning(
                 "Ces fichiers ne sont plus dans le dossier décompressé : la fusion les supprimera de la prod si vous le\n"
                 . "confirmez. Vérifiez qu'ils ont bien été retirés du projet, et non oubliés par une archive incomplète.",
             );
         }
 
         if (0 !== $conflicts->pendingCount()) {
-            $io->section('Conflits prévus');
-            $io->listing($this->truncate($this->conflictLines($conflicts, clickable: false)));
-            $io->writeln(
+            $this->io->section('Conflits prévus');
+            $this->io->shortListing($this->io->conflictLines($conflicts, clickable: false));
+            $this->io->writeln(
                 "Les marqueurs n'apparaissent que là où dév <comment>et</comment> prod ont modifié la même zone ; un fichier modifié\n"
                 . 'seulement en dév est appliqué directement. La relecture complète, c’est ce rapport : avant la fusion.',
             );
-            $io->newLine();
+            $this->io->newLine();
         }
     }
 
@@ -562,7 +650,7 @@ final class GitMergeCommand extends AbstractGitCommand
     {
         return match ($simulation->prodState) {
             ProdState::Absent => "<comment>nouvelle prod</comment> — le dossier n'existe pas : il sera créé, puis rempli par clone du relais.\n"
-                . '   Vérifiez le chemin : une faute de frappe créerait une prod que le serveur web ne sert pas.',
+                . 'Vérifiez le chemin : une faute de frappe créerait une prod que le serveur web ne sert pas.',
             ProdState::Empty => '<comment>nouvelle prod</comment> — dossier vide, rempli par clone du relais.',
             ProdState::WithoutHistory => "<comment>prod en service</comment>, sans historique git — {$simulation->prodFiles} fichier(s), photographiés"
                 . ' (« Baseline prod ») avant la fusion.',

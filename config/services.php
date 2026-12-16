@@ -28,6 +28,7 @@ use Clchevrin\ProdMergit\Service\DeliveryBuilder;
 use Clchevrin\ProdMergit\Service\DependencyStore;
 use Clchevrin\ProdMergit\Service\GitRunner;
 use Clchevrin\ProdMergit\Service\IgnoreChecker;
+use Clchevrin\ProdMergit\Service\Journal;
 use Clchevrin\ProdMergit\Service\MergeSimulator;
 use Clchevrin\ProdMergit\Service\MergitContext;
 use Clchevrin\ProdMergit\Service\ProdConsole;
@@ -55,6 +56,7 @@ return static function (ContainerConfigurator $container): void {
 
     // Services partagés par les commandes. MergitSettings est déclaré par ProdMergitBundle::loadExtension(),
     // avec les réglages lus dans config/packages/prod_mergit.yaml.
+    $services->set(Journal::class);
     $services->set(GitRunner::class);
     $services->set(MergitContext::class);
     $services->set(ConflictInspector::class);

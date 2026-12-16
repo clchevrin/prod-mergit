@@ -53,6 +53,14 @@ final class DeliveryBuilder
     public function prepareSource(string $sourceDir): bool
     {
         if (file_exists("{$sourceDir}/.git")) {
+            $damage = $this->git->damage($sourceDir);
+            if (null !== $damage) {
+                throw new DeploymentException(
+                    "Le .git du dossier décompressé est abîmé ({$damage}) :\n  {$sourceDir}/.git\n\n"
+                    . 'Supprimez-le, puis relancez : mergit en recréera un. Les fichiers du projet ne sont pas concernés.',
+                );
+            }
+
             return false;
         }
 
@@ -72,6 +80,10 @@ final class DeliveryBuilder
     {
         // Un relais, c'est un dépôt bare à la racine exacte du chemin (« --git-dir » vaut alors « . »).
         // Un dossier situé dans une copie de travail répondrait aussi à « rev-parse », au nom du dépôt parent.
+        $damage = $this->relayDamage($relayDir);
+        if (null !== $damage) {
+            throw new DeploymentException($damage);
+        }
         if (is_dir($relayDir)) {
             $answer = $this->git->run(['rev-parse', '--is-bare-repository', '--git-dir'], $relayDir)->getOutput();
             if ("true\n." === trim(str_replace("\r", '', $answer))) {
@@ -91,6 +103,16 @@ final class DeliveryBuilder
         $this->git->initRepository($relayDir, bare: true);
 
         return true;
+    }
+
+    /** @return string|null Message d'arrêt si le dossier est un relais abîmé (fichiers effacés à la main) ; null sinon, y compris si ce n'est pas un relais. */
+    public function relayDamage(string $relayDir): ?string
+    {
+        // « objects » et « refs » à la racine : c'est, ou c'était, un dépôt bare.
+        $damage = is_dir("{$relayDir}/objects") && is_dir("{$relayDir}/refs") ? $this->git->damage($relayDir) : null;
+
+        return null === $damage ? null : "Le relais est abîmé ({$damage}) :\n  {$relayDir}\n\n"
+            . 'Renommez ce dossier, puis relancez : mergit recréera le relais et y remettra la dernière livraison connue de la prod.';
     }
 
     /**
@@ -125,11 +147,14 @@ final class DeliveryBuilder
     /**
      * Garde-fou multi-poste : l'archive doit contenir la dernière livraison.
      *
-     * Cas concret : une v2 est livrée le 30/11 (Export.php ajouté, FactureController.php modifié).
+     * Cas concret : une v2 est livrée le 30/11 (Export.php ajouté, ContactController.php modifié).
      * Un autre poste packe ensuite depuis une branche qui ne l'a pas : sans ce contrôle, sa
      * livraison annulerait la modification du contrôleur sans rien dire. On vérifie donc que le
      * HEAD de dév consigné dans la dernière livraison figure dans l'historique de B. Pas
      * d'échappatoire : pour revenir en arrière, rollback en prod ou revert en dév.
+     *
+     * Exception : un B qui ne connaît pas du tout ce commit. C'est soit un poste qui n'a pas récupéré la dernière
+     * livraison, soit un projet dont le .git a été recréé, et rien ne les distingue : la commande pose la question.
      *
      * @param string $sourceDir Dépôt de B.
      * @param string|null $relayTip Dernière livraison ({@see self::fetchRelayTip()}).
@@ -160,10 +185,13 @@ final class DeliveryBuilder
             return SourceCheck::NoHistory;
         }
 
-        // Code 0 : ancêtre (ou identique). Code 1 : non. Code 128 : commit absent de B — il n'en descend pas non plus.
+        // Code 0 : ancêtre (ou identique). Code 1 : non. Code 128 : commit absent de B.
         $previous = strtok(trim($previous), "\n") ?: '';
         if ($this->git->run(['merge-base', '--is-ancestor', $previous, 'HEAD'], $sourceDir)->isSuccessful()) {
             return SourceCheck::Verified;
+        }
+        if (!$this->git->run(['cat-file', '-e', "{$previous}^{commit}"], $sourceDir)->isSuccessful()) {
+            return SourceCheck::Unknown;
         }
 
         // Date et titre mis en forme ici plutôt que par git : sous Windows, mieux vaut ne lui passer aucun accent.

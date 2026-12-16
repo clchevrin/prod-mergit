@@ -37,6 +37,12 @@ final class DeploymentException extends \RuntimeException
     {
         $detail = trim($process->getErrorOutput()) ?: trim($process->getOutput());
 
+        // Verrou laissé par une commande git interrompue (terminal fermé, serveur redémarré) : git ne l'enlève jamais seul.
+        if (1 === preg_match("/'([^']+\.lock)': File exists/", $detail, $lock)) {
+            $what .= "\nUne commande git précédente a été interrompue et a laissé un verrou. Si aucune autre commande n'est en cours,\n"
+                . "supprimez ce fichier, puis relancez :\n  {$lock[1]}\n";
+        }
+
         return new self('' === $detail ? $what : "{$what}\n{$detail}");
     }
 }

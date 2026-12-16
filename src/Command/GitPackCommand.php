@@ -98,12 +98,12 @@ final class GitPackCommand extends AbstractGitCommand
      */
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
-        $io = $this->initIo($input, $output);
+        $this->initIo($input, $output);
         $this->runner->useOutput($output);
-        $io->title('Archive de transfert du projet');
+        $this->io->title('Archive de transfert du projet');
 
         if (!class_exists(ZipArchive::class)) {
-            $io->error("L'extension PHP « zip » est requise pour créer l'archive. Activez « extension=zip » dans le php.ini, puis relancez.");
+            $this->io->error("L'extension PHP « zip » est requise pour créer l'archive. Activez « extension=zip » dans le php.ini, puis relancez.");
 
             return Command::FAILURE;
         }
@@ -114,32 +114,30 @@ final class GitPackCommand extends AbstractGitCommand
         try {
             $settings = $this->resolveSettings($input);
         } catch (InvalidArgumentException $e) {
-            $io->error($e->getMessage());
+            $this->io->error($e->getMessage());
 
             return Command::FAILURE;
         }
         $exclusions = [...$settings['config'], ...$settings['options']];
 
-        $this->doSomethingTitle('Réglages:');
-        $this->ioMap([
+        $this->io->stepTitle('Réglages:');
+        $this->io->map([
             'taille maximale' => null === $settings['maxSize'] ? 'aucune' : $this->humanSize($settings['maxSize']) . " ({$settings['sizeOrigin']})",
             'exclusions     ' => self::describeExclusions($settings['config'], $settings['options']),
+            ...(true === $input->getOption('no-config') ? ['configuration  ' => 'config/packages/prod_mergit.yaml ignoré (--no-config)'] : []),
         ]);
-        if (true === $input->getOption('no-config')) {
-            $io->writeln('   - config/packages/prod_mergit.yaml ignoré (--no-config)');
-        }
 
         // Dépendances et exclusions doivent être ignorées par le .gitignore (-v : commandes git, -vv : chemin par chemin).
         try {
-            $review = $this->step('Contrôle du .gitignore:', fn (): array => $this->reviewIgnore($root, $exclusions), self::describeReview(...));
+            $review = $this->io->step('Contrôle du .gitignore:', fn (): array => $this->reviewIgnore($root, $exclusions), self::describeReview(...));
         } catch (DeploymentException $e) {
-            $io->error($e->getMessage());
+            $this->io->error($e->getMessage());
 
             return Command::FAILURE;
         }
-        if ($io->isVeryVerbose()) {
+        if ($this->io->isVeryVerbose()) {
             foreach ([...$review['dependencies'], ...$review['exclusions']] as $status) {
-                $io->writeln("    {$status['path']} : " . ($status['ignored'] ? '<info>ignoré</info>' : '<comment>non ignoré, donc livré</comment>'));
+                $this->io->detail("{$status['path']} : " . ($status['ignored'] ? '<info>ignoré</info>' : '<comment>non ignoré, donc livré</comment>'));
             }
         }
         $dependencies = [];
@@ -153,55 +151,55 @@ final class GitPackCommand extends AbstractGitCommand
             array_filter($review['exclusions'], static fn (array $status): bool => !$status['ignored']),
         ));
         if ([] !== $dependencies) {
-            $io->error(IgnoreChecker::explain($dependencies));
+            $this->io->error(IgnoreChecker::explain($dependencies));
 
             return Command::FAILURE;
         }
         if ([] !== $delivered) {
-            $io->error(IgnoreChecker::explainExclusions($delivered));
+            $this->io->error(IgnoreChecker::explainExclusions($delivered));
 
             return Command::FAILURE;
         }
 
         // --- Étape 1 : où écrire l'archive ? -------------------------------------
-        $this->doSomethingTitle('Destination:');
-        $this->startProcess();
+        $this->io->stepTitle('Destination:');
+        $this->io->startProcess();
         $destination = $input->getArgument('destination');
         $archivePath = $this->resolveArchivePath(\is_string($destination) ? $destination : null, $root, $rootName);
 
         try {
             (new Filesystem())->mkdir(\dirname($archivePath));
         } catch (\Throwable $e) {
-            $this->finishProcess('');
-            $io->error("Impossible de créer le dossier de destination : " . $e->getMessage());
+            $this->io->finishProcess('');
+            $this->io->error("Impossible de créer le dossier de destination : " . $e->getMessage());
 
             return Command::FAILURE;
         }
-        $this->finishProcess($archivePath);
+        $this->io->finishProcess($archivePath);
 
         // --- Étape 2 : parcours du projet. ---------------------------------------
-        $this->doSomethingTitle('Inventaire du projet:');
-        $this->startProcess();
+        $this->io->stepTitle('Inventaire du projet:');
+        $this->io->startProcess();
         $scan = $this->scan($root, $rootName, $archivePath, $exclusions);
-        $this->finishProcess(
+        $this->io->finishProcess(
             count($scan['files']) . ' fichier(s), ' . count($scan['dirs']) . ' dossier(s)',
         );
 
         if ([] === $scan['files'] && [] === $scan['dirs']) {
-            $io->error("Le projet ne contient aucun fichier à archiver : {$root}");
+            $this->io->error("Le projet ne contient aucun fichier à archiver : {$root}");
 
             return Command::FAILURE;
         }
 
         // --- Étape 3 : construction de l'archive. --------------------------------
-        $this->doSomethingTitle('Compression:');
-        $this->startProcess();
+        $this->io->stepTitle('Compression:');
+        $this->io->startProcess();
 
         $zip  = new ZipArchive();
         $code = $zip->open($archivePath, ZipArchive::CREATE | ZipArchive::OVERWRITE);
         if (true !== $code) {
-            $this->finishProcess('');
-            $io->error("Impossible de créer l'archive « {$archivePath} » (code ZipArchive : {$code}).");
+            $this->io->finishProcess('');
+            $this->io->error("Impossible de créer l'archive « {$archivePath} » (code ZipArchive : {$code}).");
 
             return Command::FAILURE;
         }
@@ -217,8 +215,8 @@ final class GitPackCommand extends AbstractGitCommand
             if (!$zip->addFile($root . '/' . $relative, $rootName . '/' . $relative)) {
                 $zip->close();
                 @unlink($archivePath);
-                $this->finishProcess('');
-                $io->error("Échec de l'ajout de « {$relative} » à l'archive. Archive incomplète supprimée.");
+                $this->io->finishProcess('');
+                $this->io->error("Échec de l'ajout de « {$relative} » à l'archive. Archive incomplète supprimée.");
 
                 return Command::FAILURE;
             }
@@ -227,23 +225,23 @@ final class GitPackCommand extends AbstractGitCommand
             if (0 === ++$added % self::FLUSH_EVERY) {
                 if (!$zip->close() || true !== $zip->open($archivePath)) {
                     @unlink($archivePath);
-                    $this->finishProcess('');
-                    $io->error("Échec de l'écriture de l'archive après {$added} fichier(s). Archive incomplète supprimée.");
+                    $this->io->finishProcess('');
+                    $this->io->error("Échec de l'écriture de l'archive après {$added} fichier(s). Archive incomplète supprimée.");
 
                     return Command::FAILURE;
                 }
-                $this->advanceProcess();
+                $this->io->advanceProcess();
             }
         }
 
         if (!$zip->close()) {
             @unlink($archivePath);
-            $this->finishProcess('');
-            $io->error("Échec de la finalisation de l'archive. Archive incomplète supprimée.");
+            $this->io->finishProcess('');
+            $this->io->error("Échec de la finalisation de l'archive. Archive incomplète supprimée.");
 
             return Command::FAILURE;
         }
-        $this->finishProcess("{$added} fichier(s) compressé(s)");
+        $this->io->finishProcess("{$added} fichier(s) compressé(s)");
 
         // --- Étape 4 : taille, mesurée sur le zip écrit (vendor/ se compresse beaucoup). --
         clearstatcache(true, $archivePath);
@@ -251,23 +249,23 @@ final class GitPackCommand extends AbstractGitCommand
         if (null !== $settings['maxSize'] && $size > $settings['maxSize']) {
             $heaviest = $this->heaviest($archivePath, $rootName);
             @unlink($archivePath);
-            $io->error(
+            $this->io->error(
                 "L'archive fait {$this->humanSize($size)}, au-delà de la limite de {$this->humanSize($settings['maxSize'])} ({$settings['sizeOrigin']}) :"
                 . ' elle a été supprimée.',
             );
-            $this->doSomethingTitle('Le plus lourd, une fois compressé:');
-            $io->listing($heaviest);
-            $io->writeln([
+            $this->io->stepTitle('Le plus lourd, une fois compressé:');
+            $this->io->listing($heaviest);
+            $this->io->writeln([
                 'Excluez ce qui n’a pas à partir (--exclude, ou pack.exclude dans config/packages/prod_mergit.yaml),',
                 'ou levez la limite le temps d’un lancement : --max-size=0',
             ]);
-            $io->newLine();
+            $this->io->newLine();
 
             return Command::FAILURE;
         }
 
         // --- Étape 5 : récapitulatif. --------------------------------------------
-        $this->ioMap([
+        $this->io->map([
             'archive        ' => $archivePath,
             'racine interne ' => $rootName . '/',
             'fichiers       ' => (string) $added,
@@ -278,21 +276,21 @@ final class GitPackCommand extends AbstractGitCommand
         $this->reportSkipped($scan['links'], 'Liens symboliques ignorés (leur cible n’aurait pas de sens sur le serveur)');
         $this->reportSkipped($scan['archives'], 'Archives précédentes ignorées (elles auraient gonflé celle-ci)');
 
-        $io->success('Archive prête à être transportée sur le serveur.');
+        $this->io->success('Archive prête à être transportée sur le serveur.');
 
-        $this->doSomethingTitle('Étapes suivantes:');
-        $io->writeln("  1. déposer « " . basename($archivePath) . " » sur le serveur et le décompresser");
-        $io->newLine();
-
-        $io->writeln("  2. dans le dossier « {$rootName} » décompressé, renseigner MERGIT_RELAY_DIR et MERGIT_TARGET_DIR");
-        $io->writeln('     dans le .env.local (à créer s’il n’y est pas), puis :');
-        $io->writeln([
-            '       php bin/console mergit:check            # configuration, relais, prod, dépendances',
-            '       php bin/console mergit:merge --dry-run  # ce que la fusion changerait en prod',
-            '       php bin/console mergit:merge            # livraison, fusion, dépendances, cache',
-            '       php bin/console mergit:audit            # seulement en cas de conflit',
+        $this->io->stepTitle('Étapes suivantes:');
+        $this->io->numbered([
+            'déposer « ' . basename($archivePath) . ' » sur le serveur et le décompresser',
+            "dans le dossier « {$rootName} » décompressé, renseigner MERGIT_RELAY_DIR et MERGIT_TARGET_DIR\n"
+            . 'dans son .env.local (<comment>php bin/console mergit:init</comment> pose les questions), puis :',
         ]);
-        $io->newLine();
+        $this->io->commands([
+            'php bin/console mergit:check'           => 'configuration, relais, prod, dépendances',
+            'php bin/console mergit:merge --dry-run' => 'ce que la fusion changerait en prod',
+            'php bin/console mergit:merge'           => 'livraison, fusion, dépendances, cache',
+            'php bin/console mergit:audit'           => 'seulement en cas de conflit',
+        ]);
+        $this->io->newLine();
 
         return Command::SUCCESS;
     }
@@ -560,22 +558,21 @@ final class GitPackCommand extends AbstractGitCommand
      */
     private function reportSkipped(array $items, string $label): void
     {
-        $io = $this->io;
-        if (null === $io || [] === $items) {
+        if ([] === $items) {
             return;
         }
 
-        $io->writeln("   - {$label} : <comment>" . count($items) . '</comment>');
+        $this->io->map([$label => (string) count($items)]);
 
-        if (!$io->isVerbose()) {
+        if (!$this->io->isVerbose()) {
             return;
         }
 
-        $shown = $io->isVeryVerbose() ? $items : \array_slice($items, 0, self::MAX_SKIPPED);
+        $shown = $this->io->isVeryVerbose() ? $items : \array_slice($items, 0, self::MAX_SKIPPED);
         if (count($items) > count($shown)) {
             $shown[] = '… et ' . (count($items) - count($shown)) . ' autre(s) (-vv pour tout voir)';
         }
-        $io->listing($shown);
+        $this->io->listing($shown);
     }
 
     /**

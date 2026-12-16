@@ -33,7 +33,6 @@ use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Formatter\OutputFormatter;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
-use Symfony\Component\Console\Style\SymfonyStyle;
 
 /**
  * Boucle une fusion restée en conflit dans la prod.
@@ -79,49 +78,55 @@ final class GitAuditCommand extends AbstractGitCommand
      */
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
-        $io = $this->initIo($input, $output);
+        $this->initIo($input, $output);
         $this->runner->useOutput($output);
-        $io->title('Audit de la fusion en cours');
+        $this->io->title('Audit de la fusion en cours');
 
         try {
-            $this->ok('git ' . $this->runner->ensureSupported());
+            $this->io->ok('git ' . $this->runner->ensureSupported());
         } catch (GitUnavailableException $e) {
-            $io->error($e->getMessage());
+            $this->io->error($e->getMessage());
 
             return Command::FAILURE;
         }
 
         $target = $this->context->targetDir();
-        $this->ioMap(['prod' => $target]);
-        $io->newLine();
+        $this->io->map(['prod' => $target]);
+        $this->io->newLine();
 
+        $damage = $this->merger->damage($target);
+        if (null !== $damage) {
+            $this->io->error($damage);
+
+            return Command::FAILURE;
+        }
         if ($this->context->targetIsProject() && !$this->merger->isProd($target)) {
-            $io->error(self::NOT_A_PROD);
+            $this->io->error(self::NOT_A_PROD);
 
             return Command::FAILURE;
         }
         if (!file_exists("{$target}/.git")) {
-            $io->error("La prod n'est pas un dépôt git : il n'y a aucune fusion à auditer.\n  {$target}");
+            $this->io->error("La prod n'est pas un dépôt git : il n'y a aucune fusion à auditer.\n  {$target}");
 
             return Command::FAILURE;
         }
         if (!$this->merger->mergeInProgress($target)) {
-            $io->success('Aucune fusion en cours — rien à finaliser.');
+            $this->io->success('Aucune fusion en cours — rien à finaliser.');
 
             return Command::SUCCESS;
         }
 
         try {
-            return $this->audit($input, $io, $target);
+            return $this->audit($target);
         } catch (DeploymentException $e) {
-            $io->error($e->getMessage());
+            $this->io->error($e->getMessage());
 
             return Command::FAILURE;
         }
     }
 
     /** @throws DeploymentException */
-    private function audit(InputInterface $input, SymfonyStyle $io, string $target): int
+    private function audit(string $target): int
     {
         $report = $this->inspector->inspect($target);
 
@@ -132,11 +137,11 @@ final class GitAuditCommand extends AbstractGitCommand
                 ? ["« {$path} » a été supprimé en dév, mais modifié en prod :", 'garder la version prod', 'le supprimer, comme en dév']
                 : ["« {$path} » a été supprimé en prod, mais modifié en dév :", 'le laisser supprimé, comme en prod', 'reprendre la version dév'];
 
-            $this->settle($io, $target, $conflict->path, $question, $keepProd, $takeDev, $conflict->deletedIn);
+            $this->settle($target, $conflict->path, $question, $keepProd, $takeDev, $conflict->deletedIn);
         }
         foreach ($report->binaries as $path) {
             $question = '« ' . OutputFormatter::escape($path) . ' » (binaire) a été modifié des deux côtés :';
-            $this->settle($io, $target, $path, $question, 'garder la version prod', 'prendre la version dév');
+            $this->settle($target, $path, $question, 'garder la version prod', 'prendre la version dév');
         }
         if ([] !== $report->deletions || [] !== $report->binaries) {
             $report = $this->inspector->inspect($target);
@@ -144,36 +149,36 @@ final class GitAuditCommand extends AbstractGitCommand
 
         // --- Ce qui attend encore --------------------------------------------------
         if (!$report->isSettled()) {
-            $io->warning("{$report->pendingCount()} fichier(s) attendent encore un arbitrage.");
-            $io->listing($this->truncate($this->conflictLines($report, clickable: true)));
-            $io->writeln([
+            $this->io->warning("{$report->pendingCount()} fichier(s) attendent encore un arbitrage.");
+            $this->io->shortListing($this->io->conflictLines($report, clickable: true));
+            $this->io->writeln([
                 'Arbitrez les marqueurs dans les fichiers ci-dessus, puis relancez <comment>php bin/console mergit:audit</comment> :',
                 'les questions reviendront pour les fichiers laissés « plus tard ».',
                 'Pour tout abandonner : <comment>php bin/console mergit:merge --abort</comment>',
             ]);
-            $io->newLine();
+            $this->io->newLine();
 
             return Command::SUCCESS;
         }
 
         // --- Plus rien n'attend : commit de déploiement ---------------------------
         if ([] !== $report->resolved) {
-            $this->doSomethingTitle('Fichiers arbitrés à la main:');
-            $io->listing($this->truncate(array_map(OutputFormatter::escape(...), $report->resolved)));
+            $this->io->stepTitle('Fichiers arbitrés à la main:');
+            $this->io->shortListing(array_map(OutputFormatter::escape(...), $report->resolved));
         }
 
-        $this->step(
+        $this->io->step(
             'Commit de déploiement:',
             fn (): string => $this->merger->finalize($target, $report->resolved),
             fn (string $sha): string => OutputFormatter::escape(trim($this->runner->run(['log', '-1', '--format=%h %s', $sha], $target)->getOutput())),
         );
-        $io->success('Fusion bouclée.');
+        $this->io->success('Fusion bouclée.');
 
         // Les archives préparées par mergit:merge suffisent ; lancé depuis B, l'audit peut aussi y prendre ce qui manquerait.
         $source = $this->context->targetIsProject() ? null : $this->context->projectDir();
-        $this->offerDependencies($input, $this->dependencies, $target, $source, 'HEAD^1');
+        $this->offerDependencies($this->dependencies, $target, $source, 'HEAD^1');
 
-        return $this->offerAssetsAndCache($input, $this->console, $target, 'HEAD^1', $this->settings->postDeploy) ? Command::SUCCESS : Command::FAILURE;
+        return $this->offerAssetsAndCache($this->console, $target, 'HEAD^1', $this->settings->postDeploy) ? Command::SUCCESS : Command::FAILURE;
     }
 
     /**
@@ -186,7 +191,6 @@ final class GitAuditCommand extends AbstractGitCommand
      * @throws DeploymentException
      */
     private function settle(
-        SymfonyStyle $io,
         string $target,
         string $path,
         string $question,
@@ -195,7 +199,7 @@ final class GitAuditCommand extends AbstractGitCommand
         ?ConflictSide $deletedIn = null,
     ): void {
         $choices = [$keepProd, $takeDev, self::LATER];
-        $answer  = $io->choice($question, $choices, self::LATER);
+        $answer  = $this->io->choice($question, $choices, self::LATER);
         $choice  = match (array_search($answer, $choices, true)) {
             0       => Resolution::KeepProd,
             1       => Resolution::TakeDev,
@@ -204,7 +208,7 @@ final class GitAuditCommand extends AbstractGitCommand
 
         $this->merger->settle($target, $path, $choice, $deletedIn);
         if (Resolution::Later !== $choice) {
-            $this->ok(OutputFormatter::escape($path) . ' : ' . (Resolution::KeepProd === $choice ? $keepProd : $takeDev));
+            $this->io->ok(OutputFormatter::escape($path) . ' : ' . (Resolution::KeepProd === $choice ? $keepProd : $takeDev));
         }
     }
 }

@@ -111,8 +111,8 @@ relais ne doit pas demander une nouvelle livraison.
 
 | Variable | Rôle | Exemple |
 |---|---|---|
-| `MERGIT_RELAY_DIR` | Relais *bare* (**C**) : un dossier dédié, absent ou vide la première fois. `mergit:merge` le crée. | `C:/git/relais-facturation` |
-| `MERGIT_TARGET_DIR` | Racine de la production (**D**). | `C:/inetpub/wwwroot/facturation` |
+| `MERGIT_RELAY_DIR` | Relais *bare* (**C**) : un dossier dédié, absent ou vide la première fois. `mergit:merge` le crée. | `C:/git/relay` |
+| `MERGIT_TARGET_DIR` | Racine de la production (**D**). | `C:/var/www` |
 
 `mergit:pack` emporte tout le projet, `.env.local` du poste de dév compris : le `.env.local` de B
 est une copie de celui du poste. Les deux lignes peuvent donc être renseignées une fois pour toutes
@@ -170,7 +170,7 @@ prod_mergit:
 | Clé | Par défaut | Effet |
 |---|---|---|
 | `pack.max_size` | aucune limite | Taille maximale du zip, comme dans php.ini (`800K`, `500M`, `2G`). |
-| `pack.exclude` | rien | Chemins relatifs à la racine, dossiers ou fichiers, casse ignorée. |
+| `pack.exclude` | rien | Chemins relatifs à la racine, dossiers ou fichiers, casse ignorée, sans joker (`*`, `?`). |
 | `dependencies.keep` | tout garder | Nombre de versions gardées par dossier de dépendances (au moins 1). |
 | `post_deploy` | rien | Commandes du `bin/console` de la prod, avec leurs arguments. |
 
@@ -196,7 +196,7 @@ php bin/console mergit:pack
 php bin/console mergit:init                          # si les chemins du serveur manquent
 php bin/console mergit:check                         # rien ne bloque ?
 php bin/console mergit:merge --dry-run               # ce que la fusion changerait
-php bin/console mergit:merge -m "Correctif facture"  # fusion, dépendances, assets, cache
+php bin/console mergit:merge -m "Correctif contact"  # fusion, dépendances, assets, cache
 php bin/console mergit:audit                         # seulement si des conflits attendent
 ```
 
@@ -217,16 +217,17 @@ Pose les questions de configuration, puis écrit après confirmation. Refusée d
 `-n`.
 
 1. **Chemins du serveur** : relais et prod. Chaque réponse est contrôlée (chemin absolu, relais
-   absent, vide ou bare, prod différente de ce dossier). Laissés vides, ils ne sont pas écrits :
+   absent, vide ou bare, prod différente de ce dossier). Sans réponse, la variable est écrite vide :
    pratique sur le poste quand on ne les connaît pas encore. Dans `.env.local`, seules ces deux
    lignes changent (remplacées sur place, ou ajoutées) ; le fichier est créé s'il manque. Les
    chemins sont écrits avec des `/` et entre apostrophes.
 2. **Réglages du projet** : `max_size`, exclusions, `keep`, `post_deploy`, contrôlés avec les mêmes
    règles que le reste (exclusion ignorée par le `.gitignore`, `keep` au moins 1…). Les listes se
-   saisissent séparées par des virgules. Le fichier complet s'affiche avant la confirmation ; s'il
+   saisissent séparées par `|` (`var/cache | var/log`), les commandes sans `php bin/console`. Le fichier complet s'affiche avant la confirmation ; s'il
    existe déjà, il est **réécrit** (les commentaires ajoutés à la main sont perdus).
 
-Chaque question propose la valeur en place : Entrée la garde, `-` la vide.
+Chaque question propose la valeur en place : Entrée la garde, `-` la vide, `?` affiche un exemple et
+le format attendu, puis repose la question.
 
 ### `mergit:pack` — poste de dév
 
@@ -287,7 +288,7 @@ Le plus lourd, une fois compressé:
 
 ### `mergit:check` — dossier décompressé ou production
 
-Passe tout en revue **sans rien écrire** (ni fetch, ni init, ni remote) :
+Passe tout en revue **sans rien écrire** d'autre que son journal (ni fetch, ni init, ni remote) :
 
 - git ≥ 2.38, PHP, extension zip ;
 - depuis B : `MERGIT_RELAY_DIR` renseignée, relais valide (ou absent : il sera créé), dernière
@@ -309,7 +310,7 @@ le dossier décompressé.
 
 ```bash
 php bin/console mergit:merge --dry-run
-php bin/console mergit:merge -m "Correctif facture"
+php bin/console mergit:merge -m "Correctif contact"
 php bin/console mergit:merge --abort
 ```
 
@@ -485,7 +486,7 @@ Chaque livraison note dans le trailer `Source-HEAD` le commit de dév dont l'arc
 ce commit.
 
 Cas concret : un premier poste livre une v2 (ajoute `Export.php`, modifie
-`FactureController.php`). Un autre poste packe ensuite depuis une branche qui n'a pas la v2. Sans contrôle, sa livraison
+`ContactController.php`). Un autre poste packe ensuite depuis une branche qui n'a pas la v2. Sans contrôle, sa livraison
 annulerait la modification du contrôleur sans rien dire. Avec :
 
 ```
@@ -493,7 +494,9 @@ L'archive ne contient pas la livraison du 08/12/2026 à 09:10 (« Livraison … 
 … Récupérez-la en dév (commit abc1234), puis refaites un « mergit:pack ».
 ```
 
-Il n'y a pas d'échappatoire (`--force`) : pour revenir en arrière, c'est `mergit:rollback` en prod,
+Quand l'archive connaît ce commit sans le contenir, il n'y a pas d'échappatoire (`--force`) ; quand elle
+ne le connaît pas du tout, la question est posée (voir
+[Si quelque chose a été supprimé ou abîmé](#si-quelque-chose-a-été-supprimé-ou-abîmé)). Pour revenir en arrière, c'est `mergit:rollback` en prod,
 ou un `git revert` en dév — qui garde l'historique et passe le garde-fou.
 
 Un projet livré sans git n'a rien à vérifier : c'est un fonctionnement normal, et seul le rapport
@@ -510,6 +513,8 @@ remplacée entre-temps le détecte.
 - dans `.git` : les commits `Baseline prod`, `Delta prod` et `Déploiement`, les tags
   `avant-rollback-…` et `avant-annulation-…`, le remote vers le relais, la marque `mergit.prod`
   dans la configuration locale ;
+- dans `.mergit/` : la dernière livraison déployée et une copie des livraisons, pour reconstruire un
+  historique perdu ;
 - dans `.mergit/deps/` : les archives des dépendances et le registre `installed.json`.
   `.mergit/` est exclu de git (`.git/info/exclude`) : un `Delta prod` n'embarque jamais
   d'archives. Une archive peut être supprimée à la main, ou par `dependencies.keep` : la version
@@ -532,6 +537,59 @@ Sur un serveur où git n'a jamais été configuré, les commits de mergit sont s
 `-vv` ce que le `.gitignore` fait de chaque chemin contrôlé (`vendor/ : ignoré`) et les listes
 complètes.
 
+## Si quelque chose a été supprimé ou abîmé
+
+La prod et le relais gardent chacun de quoi reconstruire l'autre. La fusion suivante s'en charge, et
+l'annonce dans son rapport.
+
+| Ce qui a disparu | Ce que fait `mergit:merge` |
+|---|---|
+| `.git` de la prod | l'historique repart de la dernière livraison, notée dans `.mergit/` |
+| relais (supprimé ou vidé) | recréé, la dernière livraison est reprise de la prod |
+| relais **et** `.git` de la prod | les deux sont refaits depuis la copie `.mergit/livraison.bundle` |
+| relais, `.git` **et** `.mergit/` de la prod | l'historique repart de zéro : ce qui diffère est en conflit, rien n'est écrasé |
+| `.git` du dossier décompressé | recréé |
+| un fichier du projet, effacé en prod | listé dans « Absents de la prod », une question propose de le remettre |
+| `vendor/` (supprimé ou vidé), archive abîmée | la copie est proposée, l'archive refaite |
+| `.gitignore` de la prod | celui de la livraison s'applique : `vendor/` et `.env.local` n'entrent pas dans git |
+
+Un dépôt **abîmé** (fichiers internes de git effacés) arrête la commande : le message dit quel dossier
+déplacer, et la fusion suivante le reconstruit. `mergit:check` le signale avant la livraison.
+
+Si le `.git` de l'archive ne connaît pas du tout la dernière livraison, `mergit:merge` demande
+`Livrer quand même ? [o/N]` : soit ce `.git` a été recréé, soit l'archive vient d'un poste en retard.
+
+## Journal : comprendre ce qui s'est passé
+
+Chaque commande tient un journal et l'annonce en fin de course, par son code et son fichier :
+
+```
+Journal 7F3A2C : …/var/log/mergit/2026-12-15_141020_merge_7F3A2C.log
+```
+
+Il est dans `var/log/mergit/` du dossier **d'où la commande est lancée** (dossier décompressé, poste
+ou prod). Le code suffit pour le retrouver : il est dans le nom du fichier.
+
+| Origine | Ce qui est noté |
+|---|---|
+| `contexte` | commande et options, versions (mergit, PHP, Windows), chemins, réglages, place libre |
+| `git` | chaque commande git : code retour, durée, dossier, sortie |
+| `console` | chaque commande lancée dans la prod, avec sa sortie complète |
+| `affiche`, `réponse` | ce qui s'est affiché (même en `-q`) et les réponses aux questions |
+| `info` | détails internes : versions de dépendances attendues et en place, listes complètes |
+| `php` | avertissements PHP, même masqués (« Accès refusé » sur un fichier ouvert) |
+| `erreur` | l'erreur et sa trace |
+| `état` | réglages de git ; après un échec, l'état de chaque dépôt |
+| `fin` | code retour et durée. Absente : la commande a été interrompue |
+
+- Les 50 plus récents sont gardés.
+- Ils ne sont jamais livrés en prod, même si le projet n'ignore pas `var/` : un `.gitignore` est
+  déposé dans leur dossier.
+- Les mots de passe des URL (`mysql://user:***`) et les variables `…PASSWORD`, `…SECRET`, `…TOKEN`,
+  `…API_KEY` sont masqués. Un secret affiché autrement par une commande `post_deploy` y resterait :
+  relisez un journal avant de le transmettre.
+- Un journal impossible à écrire n'empêche pas la commande de tourner ; il n'est alors pas annoncé.
+
 ## Développement
 
 ```bash
@@ -541,8 +599,9 @@ composer test      # PHPUnit
 ```
 
 La suite monte de vrais dépôts git dans un dossier temporaire (dossier décompressé, relais,
-prod) et rejoue les déploiements de bout en bout : comptez une vingtaine de minutes sous
-Windows. Pour itérer, `vendor/bin/phpunit --filter GitMergeCommandTest`.
+prod) et rejoue les déploiements de bout en bout : comptez une trentaine de minutes sous
+Windows. Pour itérer, `vendor/bin/phpunit --filter GitMergeCommandTest`, ou toute la suite sans les
+essais de casse, les plus longs : `vendor/bin/phpunit --exclude-group casse`.
 
 ## Licence
 

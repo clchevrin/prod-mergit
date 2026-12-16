@@ -20,6 +20,7 @@ namespace Clchevrin\ProdMergit\Service;
 use Clchevrin\ProdMergit\Exception\DeploymentException;
 use Clchevrin\ProdMergit\Model\ConflictSide;
 use Clchevrin\ProdMergit\Model\Resolution;
+use Clchevrin\ProdMergit\Model\Simulation;
 
 /**
  * Côté prod : applique la livraison pour de bon, puis aide à boucler la fusion.
@@ -39,8 +40,58 @@ final class ProdMerger
     /** Clé de la configuration locale du dépôt (jamais versionnée) qui désigne une prod déployée par mergit. */
     public const PROD_MARK = 'mergit.prod';
 
+    private readonly ProdHistory $history;
+
     /** @param GitRunner $git Exécution de git. */
-    public function __construct(private readonly GitRunner $git) {}
+    public function __construct(private readonly GitRunner $git) { $this->history = new ProdHistory($git); }
+
+    /** @return string|null Message d'arrêt si le .git de la prod est abîmé (fichiers effacés à la main) ; null s'il est sain ou absent. */
+    public function damage(string $prodDir): ?string
+    {
+        $damage = file_exists("{$prodDir}/.git") ? $this->git->damage($prodDir) : null;
+
+        return null === $damage ? null : "Le .git de la prod est abîmé ({$damage}) :\n  {$prodDir}/.git\n\n"
+            . "Déplacez-le hors du site, puis lancez « mergit:merge » depuis le dossier décompressé : mergit recréera l'historique à\n"
+            . "partir de la dernière livraison connue. Aucun fichier du site n'est concerné.";
+    }
+
+    /** @return string|null Dernière livraison, remise sur un relais qui n'en avait plus aucune ({@see ProdHistory::restoreRelay()}). */
+    public function restoreRelay(string $prodDir, string $relayDir): ?string { return $this->history->restoreRelay($prodDir, $relayDir); }
+
+    /** @return bool True si la prod contient déjà cette livraison : il n'y a rien à fusionner. */
+    public function contains(string $prodDir, string $delivery): bool { return $this->git->run(['merge-base', '--is-ancestor', $delivery, 'HEAD'], $prodDir)->isSuccessful(); }
+
+    /**
+     * Fichiers de la dernière livraison déployée qui n'existent plus dans la prod, commités comme supprimés ou non.
+     *
+     * @return list<string>
+     */
+    public function missingFiles(string $prodDir): array
+    {
+        $delivery = $this->history->deployed($prodDir);
+
+        return null === $delivery ? [] : self::split($this->git->run(['diff', '--name-only', '-z', '--no-renames', '--diff-filter=D', $delivery], $prodDir)->getOutput());
+    }
+
+    /**
+     * Remet dans la prod des fichiers de la livraison qui y ont été effacés, et le commite.
+     *
+     * @param list<string> $paths Chemins relatifs ({@see Simulation::$missing}).
+     *
+     * @return string Commit créé.
+     *
+     * @throws DeploymentException
+     */
+    public function restoreFiles(string $prodDir, string $delivery, array $paths): string
+    {
+        $this->withPaths($paths, fn (array $spec): string => $this->git->mustRun(
+            ['--literal-pathspecs', 'checkout', $delivery, ...$spec],
+            $prodDir,
+            'Remise en place des fichiers absents impossible.',
+        ));
+
+        return $this->commit($prodDir, 'Remise en place de ' . \count($paths) . ' fichier(s) effacé(s) sur le serveur');
+    }
 
     /**
      * @return bool True si le dossier est une prod déployée par mergit. Sans MERGIT_TARGET_DIR, c'est ce qui
@@ -96,6 +147,7 @@ final class ProdMerger
 
         $this->git->mustRun(['clone', '--quiet', '--origin', $remote, '--branch', 'main', $relayDir, '.'], $prodDir, "Clone du relais impossible dans la prod :\n  {$prodDir}");
         $this->mark($prodDir);
+        $this->history->remember($prodDir);
 
         return \count(self::split($this->git->mustRun(['ls-files', '-z'], $prodDir, 'Lecture de la prod impossible.')));
     }
@@ -116,8 +168,18 @@ final class ProdMerger
         }
         $this->git->setRemote($prodDir, $remote, $relayDir);
         $this->mark($prodDir);
+        DependencyStore::excludeFrom($this->git, $prodDir);
 
-        return $this->commitAll($prodDir, 'Baseline prod');
+        // .git supprimé : la photo se pose sur la dernière livraison déployée, si elle est connue. La fusion sait alors ce que le
+        // serveur a changé depuis, comme si le .git n'avait jamais disparu.
+        $start = $this->history->startingPoint($prodDir);
+        if (null !== $start) {
+            $this->git->mustRun(['update-ref', 'HEAD', $start], $prodDir, 'Reprise de la dernière livraison impossible.');
+        }
+        $this->stage($prodDir, '--all');
+
+        // Vide, la photo reste utile : c'est elle qui porte le premier commit de la prod.
+        return $this->commit($prodDir, 'Baseline prod', allowEmpty: true);
     }
 
     /**
@@ -136,12 +198,38 @@ final class ProdMerger
      */
     public function recordLocalChanges(string $prodDir, bool $untracked = true): ?string
     {
-        $status = $this->git->mustRun(['status', '--porcelain', ...($untracked ? [] : ['--untracked-files=no'])], $prodDir, 'Lecture de la prod impossible.');
-        if ('' === $status) {
+        // Indexer d'abord, même sans vrai changement : un fichier dont seules les fins de ligne diffèrent ferait sinon
+        // refuser la fusion (« local changes would be overwritten »). C'est l'index qui dit ensuite s'il y a à commiter.
+        $this->stage($prodDir, $untracked ? '--all' : '--update');
+        if ($this->git->run(['diff', '--cached', '--quiet'], $prodDir)->isSuccessful()) {
             return null;
         }
 
-        return $this->commitAll($prodDir, 'Delta prod ' . date('Y-m-d H:i') . ' — modifications faites sur le serveur', $untracked ? '--all' : '--update');
+        return $this->commit($prodDir, 'Delta prod ' . date('Y-m-d H:i') . ' — modifications faites sur le serveur');
+    }
+
+    /**
+     * Dit, sans rien écrire, si {@see self::recordLocalChanges()} aurait quelque chose à commiter.
+     *
+     * « git status » ne convient pas : il compare d'abord les tailles. Cas concret : cache:clear réécrit
+     * config/reference.php avec des fins de ligne « \n » là où git l'avait extrait en « \r\n » ; status l'annonce
+     * modifié, alors que son contenu, une fois les fins de ligne normalisées, est le même.
+     *
+     * @param bool $untracked False pour ne pas compter les fichiers non suivis.
+     *
+     * @throws DeploymentException
+     */
+    public function hasLocalChanges(string $prodDir, bool $untracked = true): bool
+    {
+        if (!$this->git->run(['diff', '--quiet', 'HEAD'], $prodDir)->isSuccessful()) {
+            return true;
+        }
+
+        return $untracked && '' !== $this->git->mustRun(
+            ['ls-files', '--others', '--exclude-standard', '--directory', '--no-empty-directory'],
+            $prodDir,
+            'Lecture de la prod impossible.',
+        );
     }
 
     /**
@@ -258,6 +346,7 @@ final class ProdMerger
         }
 
         $this->git->mustRun(['commit', '--quiet', '--no-edit', '--cleanup=strip'], $prodDir, 'Commit de déploiement impossible.', $this->git->identity($prodDir));
+        $this->history->remember($prodDir);
 
         return $this->git->mustRun(['rev-parse', 'HEAD'], $prodDir, 'Lecture de la prod impossible.');
     }
@@ -275,18 +364,27 @@ final class ProdMerger
     }
 
     /**
-     * Commite le contenu de la prod (.gitignore respecté).
+     * Indexe le contenu de la prod (.gitignore respecté).
      *
      * @param string $scope « --all » pour tout le dossier, « --update » pour les seuls fichiers déjà suivis.
+     *
+     * @throws DeploymentException
+     */
+    private function stage(string $prodDir, string $scope): void
+    {
+        $this->git->mustRun(['add', $scope], $prodDir, "Inventaire de la prod impossible (git add {$scope}) :\n  {$prodDir}");
+    }
+
+    /**
+     * Commite ce qui est indexé.
      *
      * @return string Commit créé.
      *
      * @throws DeploymentException
      */
-    private function commitAll(string $prodDir, string $subject, string $scope = '--all'): string
+    private function commit(string $prodDir, string $subject, bool $allowEmpty = false): string
     {
-        $this->git->mustRun(['add', $scope], $prodDir, "Inventaire de la prod impossible (git add {$scope}) :\n  {$prodDir}");
-        $this->git->mustRun(['commit', '--quiet', '-m', $subject], $prodDir, 'Commit impossible dans la prod.', $this->git->identity($prodDir));
+        $this->git->mustRun(['commit', '--quiet', ...($allowEmpty ? ['--allow-empty'] : []), '-m', $subject], $prodDir, 'Commit impossible dans la prod.', $this->git->identity($prodDir));
 
         return $this->git->mustRun(['rev-parse', 'HEAD'], $prodDir, 'Lecture de la prod impossible.');
     }

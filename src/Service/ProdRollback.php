@@ -85,6 +85,7 @@ final class ProdRollback
         $tag = $tagPrefix . date('Ymd-His');
         $this->git->mustRun(['tag', $tag, 'HEAD'], $prodDir, "Pose du tag de sauvegarde « {$tag} » impossible : rien n'a été modifié.");
         $this->git->mustRun(['reset', '--quiet', '--hard', $target], $prodDir, "Retour à l'état visé impossible.");
+        (new ProdHistory($this->git))->remember($prodDir);
 
         return $tag;
     }

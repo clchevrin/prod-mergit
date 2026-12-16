@@ -25,7 +25,9 @@ use Symfony\Component\Process\Process;
 
 /**
  * Point de passage unique des appels à git.
- * {@see self::useOutput()}, et les autres services en profitent sans rien faire.
+ *
+ * Une commande y branche sa sortie ({@see self::useOutput()}) ; affichage en -v et journal ({@see Journal}) suivent,
+ * et les autres services en profitent sans rien faire.
  */
 final class GitRunner
 {
@@ -35,11 +37,25 @@ final class GitRunner
     /** Identité de repli des commits de mergit sur un serveur où git n'en connaît aucune. */
     public const FALLBACK_IDENTITY = ['name' => 'prod-mergit', 'email' => 'mergit@localhost'];
 
+    /**
+     * Réglages de git notés dans le journal : ceux qui changent un résultat d'un serveur à l'autre.
+     *
+     * Cas concret : avec core.autocrlf=true, un fichier réécrit en « \n » passe pour modifié ; sans ce réglage sous les
+     * yeux, l'écart entre le poste de dév et le serveur est introuvable.
+     */
+    private const JOURNALED_CONFIG = '^(core\.(autocrlf|eol|safecrlf|filemode|ignorecase|longpaths|quotepath|fsmonitor)|safe\.directory|user\.(name|email)|commit\.gpgsign|merge\..*|remote\..*\.url|mergit\..*)$';
+
     /** Sortie console de la commande en cours ; null = aucun affichage. */
     private ?OutputInterface $output = null;
 
-    /** @param string $binary Exécutable git ; par défaut celui du PATH. */
-    public function __construct(private readonly string $binary = 'git') {}
+    /** @var array<string, true> Dossiers où git a été lancé depuis l'ouverture du journal. */
+    private array $visited = [];
+
+    /**
+     * @param string $binary Exécutable git ; par défaut celui du PATH.
+     * @param Journal|null $journal Journal où noter chaque commande git ; null = aucun.
+     */
+    public function __construct(private readonly string $binary = 'git', private readonly ?Journal $journal = null) {}
 
     /** Branche la sortie console de la commande en cours, pour appliquer sa verbosité. */
     public function useOutput(OutputInterface $output): void { $this->output = $output; }
@@ -47,16 +63,16 @@ final class GitRunner
     /**
      * Exécute git et renvoie le processus terminé, sans lever d'exception en cas d'échec.
      *
-     * @param list<string>          $args Arguments transmis à git (sans le mot « git »).
-     * @param string                $cwd  Dossier de travail : B, le relais ou la prod selon l'étape.
-     * @param array<string, string> $env  Variables ajoutées à l'environnement hérité (ex. GIT_INDEX_FILE).
+     * @param list<string> $args Arguments transmis à git (sans le mot « git »).
+     * @param string $cwd Dossier de travail : B, le relais ou la prod selon l'étape.
+     * @param array<string, string> $env Variables ajoutées à l'environnement hérité (ex. GIT_INDEX_FILE).
      *
      * @return Process Processus exécuté : interroger isSuccessful(), getOutput()…
      */
     public function run(array $args, string $cwd, array $env = []): Process
     {
-        $output  = $this->output;
-        $process = new Process([$this->binary, ...$args], $cwd, $env);
+        $output = $this->output;
+        $process = new Process([$this->binary, ...$args], $cwd, $env + self::boundary($cwd));
         $process->setTimeout(null);
 
         if (null !== $output && $output->isVerbose()) {
@@ -64,7 +80,13 @@ final class GitRunner
             $output->writeln(sprintf('    <comment>$ git %s</comment>  <fg=gray>(%s)</>', $command, OutputFormatter::escape($cwd)));
         }
 
-        $process->run();
+        if (!isset($this->visited[$cwd])) {
+            $this->visited[$cwd] = true;
+            $this->probe(['config', '--show-scope', '--get-regexp', self::JOURNALED_CONFIG], $cwd, ['git', 'config', '(réglages utiles)']);
+        }
+        $startedAt = microtime(true);
+        self::complete($process);
+        $this->journal?->process('git', ['git', ...$args], $cwd, $process, $startedAt);
 
         if (null !== $output && $output->isVeryVerbose()) {
             $detail = trim($process->getOutput() . "\n" . $process->getErrorOutput());
@@ -76,13 +98,82 @@ final class GitRunner
         return $process;
     }
 
+    /** Lance git et attend sa fin. Sous Windows, Process::run() ne regarde que toutes les 200 ms, pour des commandes qui en durent souvent 50. */
+    private static function complete(Process $process): void
+    {
+        $process->start();
+        while ($process->isRunning()) {
+            usleep(2000);
+        }
+        $process->wait();
+    }
+
+    /**
+     * Interdit à git de chercher un dépôt plus haut que le dossier demandé.
+     *
+     * Cas concret : C:/var/www est lui-même un dépôt git, et le .git de C:/var/www/prod est vide. Git remonterait
+     * jusqu'à C:/var/www : le « Delta prod » y commiterait tous les sites du serveur.
+     *
+     * @return array<string, string>
+     */
+    private static function boundary(string $cwd): array { return ['GIT_CEILING_DIRECTORIES' => str_replace('\\', '/', \dirname(realpath($cwd) ?: $cwd))]; }
+
+    /** @return string|null Ce qui empêche git d'utiliser le dépôt de ce dossier, null s'il est sain. */
+    public function damage(string $dir): ?string
+    {
+        if (!$this->run(['rev-parse', '--git-dir'], $dir)->isSuccessful()) {
+            return 'git ne le reconnaît plus comme un dépôt';
+        }
+        if ($this->run(['rev-parse', '--verify', '--quiet', 'HEAD'], $dir)->isSuccessful() && !$this->run(['cat-file', '-e', 'HEAD^{tree}'], $dir)->isSuccessful()) {
+            return 'une partie de son contenu a disparu';
+        }
+
+        return null;
+    }
+
+    /** Note dans le journal l'état des dépôts touchés par la commande : après un échec, c'est là qu'elle s'est arrêtée. */
+    public function journalState(): void
+    {
+        foreach (array_keys($this->visited) as $dir) {
+            if (file_exists("{$dir}/.git")) {
+                $this->probe(['--no-optional-locks', 'status', '--short', '--branch'], $dir);
+                $this->probe(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], $dir);
+            } elseif (!is_file("{$dir}/HEAD")) {
+                continue;
+            }
+            $this->probe(['log', '--oneline', '--decorate', '--all', '-n', '10'], $dir);
+        }
+    }
+
+    /**
+     * Interroge git pour le seul journal : rien à l'écran, et jamais d'échec pour la commande en cours.
+     *
+     * @param list<string> $args Commande en lecture seule.
+     * @param list<string>|null $label Ce qui est noté à la place de la commande, si elle est illisible.
+     */
+    private function probe(array $args, string $cwd, ?array $label = null): void
+    {
+        if (null === $this->journal || !$this->journal->isOpen() || !is_dir($cwd)) {
+            return;
+        }
+
+        try {
+            $startedAt = microtime(true);
+            $process   = new Process([$this->binary, ...$args], $cwd, self::boundary($cwd));
+            self::complete($process);
+            $this->journal->process('état', $label ?? ['git', ...$args], $cwd, $process, $startedAt);
+        } catch (\Throwable $e) {
+            $this->journal->log('état', 'git ' . implode(' ', $args) . " : {$e->getMessage()}");
+        }
+    }
+
     /**
      * Exécute git et renvoie sa sortie standard, fins de ligne finales retirées ; lève une exception sinon.
      *
-     * @param list<string>          $args    Arguments transmis à git (sans le mot « git »).
-     * @param string                $cwd     Dossier de travail.
-     * @param string                $failure Ce qui n'a pas pu être fait, en clair (la sortie d'erreur de git y est ajoutée).
-     * @param array<string, string> $env     Variables ajoutées à l'environnement hérité.
+     * @param list<string> $args Arguments transmis à git (sans le mot « git »).
+     * @param string $cwd Dossier de travail.
+     * @param string $failure Ce qui n'a pas pu être fait, en clair (la sortie d'erreur de git y est ajoutée).
+     * @param array<string, string> $env Variables ajoutées à l'environnement hérité.
      *
      * @return string Sortie standard de git.
      *
@@ -102,8 +193,8 @@ final class GitRunner
     /**
      * Crée un dépôt dont la branche par défaut est « main », quelle que soit la configuration globale.
      *
-     * @param string $dir  Dossier du dépôt (créé s'il n'existe pas).
-     * @param bool   $bare True pour un dépôt sans copie de travail (le relais).
+     * @param string $dir Dossier du dépôt (créé s'il n'existe pas).
+     * @param bool $bare True pour un dépôt sans copie de travail (le relais).
      *
      * @throws DeploymentException
      */
@@ -130,6 +221,28 @@ final class GitRunner
         $verb = $this->run(['remote', 'get-url', $name], $dir)->isSuccessful() ? 'set-url' : 'add';
 
         $this->mustRun(['remote', $verb, $name, $url], $dir, "Impossible de relier {$dir} au relais (remote « {$name} »).");
+    }
+
+    /**
+     * Exclut un dossier de git dans ce seul dépôt (info/exclude) : le .gitignore du projet n'est pas touché.
+     *
+     * @param string $pattern Motif, comme dans un .gitignore (« /.mergit/ ») ; déjà présent, rien n'est ajouté.
+     * @param string $comment Raison, écrite au-dessus du motif.
+     *
+     * @throws DeploymentException
+     */
+    public function exclude(string $repoDir, string $pattern, string $comment): void
+    {
+        $file    = $this->gitPath($repoDir, 'info/exclude');
+        $content = is_file($file) ? (string) file_get_contents($file) : '';
+        if (1 === preg_match('#^' . preg_quote($pattern, '#') . '\s*$#m', $content)) {
+            return;
+        }
+
+        $dir = \dirname($file);
+        if ((!is_dir($dir) && !@mkdir($dir, 0o777, true) && !is_dir($dir)) || false === file_put_contents($file, rtrim($content) . "\n# {$comment}\n{$pattern}\n")) {
+            throw new DeploymentException("Écriture impossible :\n  {$file}");
+        }
     }
 
     /**

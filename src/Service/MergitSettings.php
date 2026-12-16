@@ -112,11 +112,15 @@ final class MergitSettings
      *
      * @return string Chemin relatif à la racine du projet, séparateurs « / », sans « ./ » ni « / » aux extrémités.
      *
-     * @throws InvalidArgumentException Chemin absolu, hors du projet, ou recouvrant un chemin protégé.
+     * @throws InvalidArgumentException Chemin absolu, hors du projet, avec joker, ou recouvrant un chemin protégé.
      */
     public static function exclusion(string $path): string
     {
         $clean = str_replace('\\', '/', trim($path));
+        // Comparé tel quel aux chemins du projet, « *.log » n'exclurait rien : mieux vaut le dire.
+        if (false !== strpbrk($clean, '*?')) {
+            throw new InvalidArgumentException("« {$path} » : les jokers * et ? ne sont pas gérés, indiquez un chemin exact (ex. var/log).");
+        }
         if (str_starts_with($clean, '/') || 1 === preg_match('#^[A-Za-z]:#', $clean)) {
             throw new InvalidArgumentException("« {$path} » : chemin relatif à la racine du projet attendu (ex. var/cache).");
         }
@@ -135,6 +139,25 @@ final class MergitSettings
                     . (self::HISTORY_DIR === $protected ? 'historique du projet, pour le garde-fou Source-HEAD' : 'dépendances à mettre en place en prod') . ').',
                 );
             }
+        }
+
+        return $clean;
+    }
+
+    /**
+     * Retire « php bin/console » d'une commande à proposer après la fusion : mergit l'ajoute lui-même.
+     *
+     * Cas concret : « php bin/console app:reindex » serait lancée en prod « php bin/console php bin/console app:reindex ».
+     *
+     * @return string Commande et ses arguments (ex. « app:reindex --force »).
+     *
+     * @throws InvalidArgumentException Rien après « php bin/console ».
+     */
+    public static function command(string $command): string
+    {
+        $clean = trim((string) preg_replace('#^(?:php\s+)?(?:\./)?bin[/\\\\]console(?=\s|$)#i', '', trim($command)));
+        if ('' === $clean) {
+            throw new InvalidArgumentException("« {$command} » : indiquez la commande à lancer (ex. doctrine:migrations:migrate).");
         }
 
         return $clean;

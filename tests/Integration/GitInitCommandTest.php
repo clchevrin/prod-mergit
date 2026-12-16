@@ -83,21 +83,92 @@ final class GitInitCommandTest extends GitWorkspaceTestCase
         self::assertFileDoesNotExist($this->project . '/.env.local', 'Écriture refusée : rien n’est écrit.');
     }
 
+    public function testAQuestionMarkShowsTheHelpThenAsksAgain(): void
+    {
+        // « ? » à chacune des six questions, puis Entrée ; les confirmations refusent l'écriture.
+        $tester = $this->init(['?', '', '?', '', 'n', '?', '', '?', '', '?', '', '?', '', 'n'], new MergitSettings(exclude: ['var/cache', 'var/log']));
+
+        $display = $tester->getDisplay();
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $display);
+        self::assertSame(12, substr_count($display, '(? : aide)'), 'Chaque question est reposée une fois.');
+        foreach (['C:/git/relay', 'C:/var/www', '500M', 'var/cache | var/log', '3', 'doctrine:migrations:migrate | app:reindex'] as $example) {
+            self::assertStringContainsString(" : {$example}", $display);
+        }
+        self::assertStringContainsString('pas de limite', $display, 'Sans valeur en place, l’aide dit ce que vaut Entrée.');
+        self::assertStringContainsString('garder var/cache | var/log', $display, 'Avec une valeur en place, Entrée la garde.');
+    }
+
+    public function testListsAreSeparatedByPipes(): void
+    {
+        // Virgules refusées dans les chemins ; dans une commande, seulement suivies d'un espace.
+        $tester = $this->init([
+            '', '', 'n',
+            '', 'var/cache,var/log', '*.log', 'var/cache | var/log', '',
+            'app:a, app:b', 'php bin/console app:export --types=pdf,csv | app:reindex', 'o',
+        ]);
+
+        $display = (string) preg_replace('/\s+/', ' ', $tester->getDisplay());
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertSame(2, substr_count($display, 'Séparez les valeurs par « | »'));
+        self::assertStringContainsString('les jokers * et ? ne sont pas gérés', $display);
+        self::assertSame(
+            ConfigWriter::renderSettings(new MergitSettings(null, ['var/cache', 'var/log'], null, ['app:export --types=pdf,csv', 'app:reindex'])),
+            file_get_contents($this->project . '/' . ConfigWriter::SETTINGS_FILE),
+        );
+    }
+
     public function testCurrentSettingsAreProposedAndRewritingIsAnnounced(): void
     {
         $this->writeFile($this->project, ConfigWriter::SETTINGS_FILE, "# réglé à la main\nprod_mergit: ~\n");
         $current = new MergitSettings(1024 ** 3, ['var/cache'], 2, ['app:reindex']);
 
-        // Aucun chemin : rien à écrire dans .env.local, aucune question ; puis Entrée partout, et « - » pour vider keep.
-        $tester = $this->init(['', '', '', '', '-', '', 'o'], $current);
+        // Entrée partout (confirmations comprises), et « - » pour vider keep.
+        $tester = $this->init(['', '', '', '', '', '-', '', ''], $current);
 
         self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
         self::assertStringContainsString('il sera réécrit', (string) preg_replace('/\s+/', ' ', $tester->getDisplay()));
-        self::assertFileDoesNotExist($this->project . '/.env.local');
         self::assertSame(
             ConfigWriter::renderSettings(new MergitSettings(1024 ** 3, ['var/cache'], null, ['app:reindex'])),
             file_get_contents($this->project . '/' . ConfigWriter::SETTINGS_FILE),
         );
+    }
+
+    public function testEnterEverywhereWritesBothFilesWithEmptyValues(): void
+    {
+        // Poste de dév, rien de connu : Entrée à chaque question, confirmations comprises ([O/n]).
+        $tester = $this->init(['', '', '', '', '', '', '', '']);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertStringContainsString('Créer .env.local avec ces lignes ? [O/n]', $tester->getDisplay());
+        self::assertSame("MERGIT_RELAY_DIR=\nMERGIT_TARGET_DIR=\n", file_get_contents($this->project . '/.env.local'), 'Vides, les variables montrent ce qui reste à renseigner.');
+        self::assertSame(ConfigWriter::renderSettings(new MergitSettings()), file_get_contents($this->project . '/' . ConfigWriter::SETTINGS_FILE));
+
+        // Une fois connus (sur le serveur), les chemins remplacent les lignes vides, sur place.
+        $this->init([$this->relay, $this->prod, '', '', '', '', '', '']);
+        self::assertSame("MERGIT_RELAY_DIR='{$this->relay}'\nMERGIT_TARGET_DIR='{$this->prod}'\n", file_get_contents($this->project . '/.env.local'));
+    }
+
+    public function testADashEmptiesAPathAlreadyWritten(): void
+    {
+        file_put_contents($this->project . '/.env.local', "APP_ENV=dev\nMERGIT_RELAY_DIR='{$this->relay}'\n");
+        $_ENV['MERGIT_RELAY_DIR'] = $this->relay;
+
+        try {
+            $tester = $this->init(['-', '', '', '', '', '', '', 'n']);
+        } finally {
+            unset($_ENV['MERGIT_RELAY_DIR']);
+        }
+
+        self::assertStringContainsString("[{$this->relay}]", $tester->getDisplay(), 'La valeur en place est proposée.');
+        self::assertSame("APP_ENV=dev\nMERGIT_RELAY_DIR=\nMERGIT_TARGET_DIR=\n", file_get_contents($this->project . '/.env.local'));
+    }
+
+    public function testNothingIsWrittenWhenTheWritingIsRefused(): void
+    {
+        $this->init(['', '', 'n', '', '', '', '', 'n']);
+
+        self::assertFileDoesNotExist($this->project . '/.env.local');
+        self::assertFileDoesNotExist($this->project . '/' . ConfigWriter::SETTINGS_FILE);
     }
 
     public function testItRefusesToRunInAProdAndWithoutQuestions(): void

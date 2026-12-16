@@ -30,7 +30,6 @@ use Symfony\Component\Console\Formatter\OutputFormatter;
 use Symfony\Component\Console\Input\InputArgument;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
-use Symfony\Component\Console\Style\SymfonyStyle;
 
 /**
  * Historique de la prod : « quelle version tourne, depuis quand, venue de quel commit de dév ? ».
@@ -79,63 +78,69 @@ final class GitLogCommand extends AbstractGitCommand
     /** @return int {@see Command::SUCCESS}, ou {@see Command::FAILURE} si la prod n'est pas un dépôt ou la limite invalide. */
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
-        $io = $this->initIo($input, $output);
+        $this->initIo($input, $output);
         $this->runner->useOutput($output);
-        $io->title('Historique de la prod');
+        $this->io->title('Historique de la prod');
 
         try {
             $this->runner->ensureSupported();
         } catch (GitUnavailableException $e) {
-            $io->error($e->getMessage());
+            $this->io->error($e->getMessage());
 
             return Command::FAILURE;
         }
 
         $prod = $this->context->targetDir();
-        $this->ioMap(['prod' => $prod]);
-        $io->newLine();
+        $this->io->map(['prod' => $prod]);
+        $this->io->newLine();
 
+        $damage = $this->merger->damage($prod);
+        if (null !== $damage) {
+            $this->io->error($damage);
+
+            return Command::FAILURE;
+        }
         if ($this->context->targetIsProject() && !$this->merger->isProd($prod)) {
-            $io->error(self::NOT_A_PROD);
+            $this->io->error(self::NOT_A_PROD);
 
             return Command::FAILURE;
         }
 
         $limit = $input->getArgument('limit');
         if (!\is_string($limit) || !ctype_digit($limit) || 0 === (int) $limit) {
-            $io->error('« ' . (\is_string($limit) ? $limit : '') . " » n'est pas un nombre d'entrées valide : indiquez un entier positif.");
+            $this->io->error('« ' . (\is_string($limit) ? $limit : '') . " » n'est pas un nombre d'entrées valide : indiquez un entier positif.");
 
             return Command::FAILURE;
         }
         if (!file_exists("{$prod}/.git")) {
-            $io->error("La prod n'est pas un dépôt git : aucun déploiement à lister.\n  {$prod}");
+            $this->io->error("La prod n'est pas un dépôt git : aucun déploiement à lister.\n  {$prod}");
 
             return Command::FAILURE;
         }
         if (!$this->runner->run(['rev-parse', '--verify', '--quiet', 'HEAD'], $prod)->isSuccessful()) {
-            $io->warning("La prod n'a encore aucun commit : aucun déploiement n'y a été appliqué.");
+            $this->io->warning("La prod n'a encore aucun commit : aucun déploiement n'y a été appliqué.");
 
             return Command::SUCCESS;
         }
 
         try {
-            $this->history($io, $prod, (int) $limit);
-            $this->rollbacks($io, $prod);
+            $this->history($prod, (int) $limit);
+            $this->rollbacks($prod);
         } catch (DeploymentException $e) {
-            $io->error($e->getMessage());
+            $this->io->error($e->getMessage());
 
             return Command::FAILURE;
         }
 
         if ($this->merger->mergeInProgress($prod)) {
-            $io->warning('Une fusion attend ses arbitrages : « mergit:audit » pour la boucler, « mergit:merge --abort » pour l’abandonner.');
+            $this->io->warning('Une fusion attend ses arbitrages : « mergit:audit » pour la boucler, « mergit:merge --abort » pour l’abandonner.');
         }
 
         return Command::SUCCESS;
     }
 
     /** @throws DeploymentException */
-    private function history(SymfonyStyle $io, string $prod, int $limit): void
+    private function history(string $prod, int $limit): void
     {
         $format = '%h%x00%P%x00%ct%x00%s%x00%(trailers:key=' . DeliveryBuilder::SOURCE_TRAILER . ',valueonly,separator=%x2C)%x1e';
         $output = $this->runner->mustRun(['log', '--first-parent', '-n', (string) $limit, "--format={$format}"], $prod, "Lecture de l'historique de la prod impossible.");
@@ -158,17 +163,17 @@ final class GitLogCommand extends AbstractGitCommand
             ];
         }
 
-        $io->table(['Date', 'Type', 'Commit', 'Message', 'Source (dév)'], $rows);
+        $this->io->table(['Date', 'Type', 'Commit', 'Message', 'Source (dév)'], $rows);
 
         $total = (int) $this->runner->mustRun(['rev-list', '--first-parent', '--count', 'HEAD'], $prod, "Lecture de l'historique de la prod impossible.");
         if ($total > $limit) {
-            $io->writeln("   {$limit} entrée(s) sur {$total}. Pour tout voir : <comment>php bin/console mergit:log {$total}</comment>");
-            $io->newLine();
+            $this->io->detail("{$limit} entrée(s) sur {$total}. Pour tout voir : <comment>php bin/console mergit:log {$total}</comment>");
+            $this->io->newLine();
         }
     }
 
     /** @throws DeploymentException */
-    private function rollbacks(SymfonyStyle $io, string $prod): void
+    private function rollbacks(string $prod): void
     {
         $tags = $this->runner->mustRun(
             [
@@ -189,8 +194,8 @@ final class GitLogCommand extends AbstractGitCommand
             $rows[] = [$when, str_starts_with($tag, ProdRollback::TAG_PREFIX) ? 'Rollback' : 'Annulation', $tag, "{$sha} " . OutputFormatter::escape($subject)];
         }
 
-        $this->doSomethingTitle('Retours arrière (le tag garde l’état quitté):');
-        $io->table(['Date', 'Type', 'Tag', 'État quitté'], $rows);
+        $this->io->stepTitle('Retours arrière (le tag garde l’état quitté):');
+        $this->io->table(['Date', 'Type', 'Tag', 'État quitté'], $rows);
     }
 
     /** @return string Type d'un commit de la ligne principale, d'après ce que mergit y a laissé. */
@@ -201,6 +206,7 @@ final class GitLogCommand extends AbstractGitCommand
             str_starts_with($subject, 'Delta prod')   => 'Delta prod',
             str_starts_with($subject, 'Baseline prod') => 'Baseline',
             str_starts_with($subject, 'Livraison')    => 'Livraison',
+            str_starts_with($subject, 'Remise en place') => 'Remise en place',
             default                                   => 'Commit',
         };
     }

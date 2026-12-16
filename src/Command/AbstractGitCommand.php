@@ -19,45 +19,41 @@ namespace Clchevrin\ProdMergit\Command;
 
 use Clchevrin\ProdMergit\Console\MergitStyle;
 use Clchevrin\ProdMergit\Exception\DeploymentException;
-use Clchevrin\ProdMergit\Model\ConflictReport;
-use Clchevrin\ProdMergit\Model\ConflictSide;
 use Clchevrin\ProdMergit\Model\Dependency;
 use Clchevrin\ProdMergit\Model\DependencyPlan;
+use Clchevrin\ProdMergit\Service\ConfigWriter;
 use Clchevrin\ProdMergit\Service\DependencyStore;
+use Clchevrin\ProdMergit\Service\GitRunner;
+use Clchevrin\ProdMergit\Service\Journal;
+use Clchevrin\ProdMergit\Service\MergitContext;
 use Clchevrin\ProdMergit\Service\ProdConsole;
+use Composer\InstalledVersions;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Formatter\OutputFormatter;
-use Symfony\Component\Console\Helper\ProgressIndicator;
-use Symfony\Component\Console\Helper\QuestionHelper;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
-use Symfony\Component\Console\Question\ConfirmationQuestion;
-use Symfony\Component\Console\Style\SymfonyStyle;
 use Symfony\Component\DependencyInjection\Attribute\Autowire;
 use Symfony\Component\Process\Process;
+use Symfony\Contracts\Service\Attribute\Required;
 
 /**
- * Socle des commandes mergit : affichage des étapes, questions, conflits, fin de déploiement.
+ * Socle des commandes mergit : style de sortie, journal ({@see Journal}), et fin de déploiement partagée (dépendances, assets, cache).
  *
- * Les commandes partagent une même présentation (titre d'étape en vert, indicateur de progression,
- * résultat sur la même ligne) et les mêmes questions « [o/N] », où « non » est la réponse par défaut
- * et celle du mode non interactif (-n). Le travail lui-même est dans les services (src/Service/).
+ * La présentation est dans {@see MergitStyle} ($this->io) ; le travail lui-même est dans les services (src/Service/).
+ * Ne restent ici que les enchaînements de services communs à plusieurs commandes.
  */
 abstract class AbstractGitCommand extends Command
 {
-    /** Nombre maximum de lignes affichées par liste avant troncature. */
-    protected const MAX_LISTED = 40;
-
     /** Arrêt d'une commande de prod lancée sans MERGIT_TARGET_DIR ailleurs que dans une prod déployée par mergit. */
     protected const NOT_A_PROD = "MERGIT_TARGET_DIR est absente, et ce dossier n'est pas une prod déployée par mergit.\n"
         . " - Dossier décompressé : renseignez MERGIT_RELAY_DIR et MERGIT_TARGET_DIR dans son .env.local.\n"
         . ' - Poste de dév : seul mergit:pack s’y lance.';
 
-    /** Style de sortie de l'exécution courante (initialisé via {@see self::initIo()}). */
-    protected ?SymfonyStyle $io = null;
+    /** Style de sortie de l'exécution courante : à créer par {@see self::initIo()} en tête d'execute(), sans quoi tout accès échoue. */
+    protected MergitStyle $io;
 
-    /** Indicateur de progression (spinner) de l'exécution courante. */
-    private ?ProgressIndicator $progressIndicator = null;
+    private ?Journal $journal = null;
+    private ?GitRunner $journalGit = null;
 
     /** @param string $projectDir Racine du projet depuis lequel la commande est lancée. */
     public function __construct(#[Autowire('%kernel.project_dir%')] protected readonly string $projectDir)
@@ -65,151 +61,44 @@ abstract class AbstractGitCommand extends Command
         parent::__construct();
     }
 
-    /** @return SymfonyStyle Style de sortie de l'exécution courante, aussi mémorisé dans {@see self::$io} ; ses erreurs passent en -q ({@see MergitStyle}). */
-    protected function initIo(InputInterface $input, OutputInterface $output): SymfonyStyle
+    /** Branche le journal, par le conteneur : les constructeurs des commandes n'ont pas à le connaître. Sans cet appel, rien n'est noté. */
+    #[Required]
+    public function useJournal(Journal $journal, GitRunner $git): void
     {
-        $this->progressIndicator = new ProgressIndicator($output);
-
-        return $this->io = new MergitStyle($input, $output);
+        $this->journal    = $journal;
+        $this->journalGit = $git;
     }
 
-    /** Affiche un message de validation d'étape (« ✓ … »). */
-    protected function ok(string $message): void { $this->io?->writeln("  <info>✓</info> {$message}"); }
-
-    /** Affiche en vert le titre d'une étape. */
-    protected function doSomethingTitle(string $message): void { $this->io?->writeln("<info>{$message}</info>"); }
-
-    /** Démarre l'indicateur de progression. */
-    protected function startProcess(): void { $this->progressIndicator?->start('Tâche en cours...'); }
-
-    /** Fait avancer l'indicateur de progression d'un cran. */
-    protected function advanceProcess(): void { $this->progressIndicator?->advance(); }
-
-    /** Arrête l'indicateur de progression sur un message de fin (« échec » en cas d'erreur). */
-    protected function finishProcess(string $message): void { $this->progressIndicator?->finish($message); }
-
     /**
-     * Annonce une étape, l'exécute sous l'indicateur de progression, puis affiche son résultat.
+     * Lance la commande en tenant son journal, et annonce en fin de course son code et son fichier.
      *
-     * En cas d'exception, l'indicateur est clos sur « échec » avant qu'elle ne remonte : le message
-     * d'erreur s'affiche alors sous l'étape qui l'a produit.
-     *
-     * @template T
-     *
-     * @param string $title Titre de l'étape.
-     * @param callable(): T $task Travail à effectuer.
-     * @param callable(T): string $done Message de fin, construit à partir du résultat.
-     *
-     * @return T Résultat de $task.
+     * Le code retour et les erreurs ne sont pas modifiés. Après un échec, l'état des dépôts est noté en plus.
      */
-    protected function step(string $title, callable $task, callable $done): mixed
+    public function run(InputInterface $input, OutputInterface $output): int
     {
-        $this->doSomethingTitle($title);
-        $this->startProcess();
+        if (null === $this->journal) {
+            return parent::run($input, $output);
+        }
 
+        $this->journal->start((string) $this->getName(), $this->journalContext($input));
         try {
-            $result = $task();
+            $status = parent::run($input, $output);
         } catch (\Throwable $e) {
-            $this->finishProcess('échec');
+            $this->journal->exception($e);
+            $this->endJournal($this->journal, $output, Command::FAILURE);
 
             throw $e;
         }
+        $this->endJournal($this->journal, $output, $status);
 
-        $this->finishProcess($done($result));
-
-        return $result;
+        return $status;
     }
 
-    /**
-     * Pose une question oui/non, « [o/N] » : « non » par défaut, et d'office en mode non interactif (-n).
-     *
-     * « o » comme « y » valent oui. Rien de ce qui modifie le relais ou la prod n'est appliqué sans cette réponse.
-     */
-    protected function confirm(InputInterface $input, string $question): bool
-    {
-        $io = $this->io;
-        if (null === $io) {
-            return false;
-        }
+    /** Crée le style de sortie de l'exécution courante ({@see self::$io}). */
+    protected function initIo(InputInterface $input, OutputInterface $output): void { $this->io = new MergitStyle($input, $output, $this->journal); }
 
-        $answer = (new QuestionHelper())->ask($input, $io, new ConfirmationQuestion(" <info>{$question}</info> [o/N] ", false, '/^[oy]/i'));
-        $io->newLine();
-
-        return true === $answer;
-    }
-
-    /**
-     * Affiche une liste de paires « clé : valeur » (valeurs en vert).
-     *
-     * @param array<string, string> $map
-     */
-    protected function ioMap(array $map): void
-    {
-        foreach ($map as $key => $value) {
-            $this->io?->writeln("   - {$key} : <info>{$value}</info>");
-        }
-    }
-
-    /**
-     * Tronque une liste trop longue pour rester lisible en console.
-     *
-     * @param list<string> $items Liste à afficher.
-     *
-     * @return list<string> La liste, éventuellement écourtée d'une ligne de résumé.
-     */
-    protected function truncate(array $items): array
-    {
-        if (\count($items) <= self::MAX_LISTED) {
-            return $items;
-        }
-
-        return [...\array_slice($items, 0, self::MAX_LISTED), '… et ' . (\count($items) - self::MAX_LISTED) . ' autre(s)'];
-    }
-
-    /**
-     * Une ligne par fichier en conflit, avec ce qu'il demande.
-     *
-     * @param bool $clickable True pour une fusion réelle : chaque marqueur est désigné par « chemin absolu:ligne »,
-     *                        lien vers le fichier ; false pour une simulation, où rien n'est encore écrit sur le disque.
-     *
-     * @return list<string>
-     */
-    protected function conflictLines(ConflictReport $report, bool $clickable): array
-    {
-        $lines = [];
-
-        foreach ($report->markers as $conflict) {
-            $where   = $clickable ? $this->fileLink($conflict->absolutePath, $conflict->location()) : OutputFormatter::escape($conflict->path);
-            $lines[] = "{$where} — {$conflict->count} bloc(s) à arbitrer";
-        }
-        foreach ($report->deletions as $conflict) {
-            $lines[] = OutputFormatter::escape($conflict->path) . (ConflictSide::Dev === $conflict->deletedIn
-                ? ' — supprimé en dév, modifié en prod'
-                : ' — supprimé en prod, modifié en dév');
-        }
-        foreach ($report->binaries as $path) {
-            $lines[] = OutputFormatter::escape($path) . ' — modifié des deux côtés, sans fusion ligne à ligne possible : une version à choisir';
-        }
-
-        return $lines;
-    }
-
-    /**
-     * Libellé cliquable vers un fichier local.
-     *
-     * Symfony n'émet pas le lien dans le terminal de PhpStorm, qui rend de lui-même cliquable un texte
-     * « chemin:ligne » : le libellé est donc toujours le chemin absolu, suivi de la ligne.
-     */
-    protected function fileLink(string $absolutePath, string $label): string
-    {
-        // Chaque segment est encodé (espaces, accents), sauf la lettre de lecteur « C: ».
-        $segments = array_map(
-            static fn (string $segment): string => 1 === preg_match('/^[A-Za-z]:$/', $segment) ? $segment : rawurlencode($segment),
-            explode('/', str_replace('\\', '/', $absolutePath)),
-        );
-
-        return '<href=file:///' . ltrim(implode('/', $segments), '/') . '>' . OutputFormatter::escape($label) . '</>';
-    }
+    /** Note dans le journal un détail qui n'a pas sa place à l'écran. Git, la console de la prod, l'affichage et les réponses y sont déjà. */
+    protected function log(string $message): void { $this->journal?->log('info', $message); }
 
     /**
      * Propose de mettre en place les dossiers de dépendances qu'attend le code de la prod.
@@ -223,30 +112,35 @@ abstract class AbstractGitCommand extends Command
      *
      * @throws DeploymentException
      */
-    protected function offerDependencies(InputInterface $input, DependencyStore $store, string $prodDir, ?string $sourceDir, ?string $before): bool
+    protected function offerDependencies(DependencyStore $store, string $prodDir, ?string $sourceDir, ?string $before): bool
     {
-        $io = $this->io;
-        if (null === $io) {
-            return false;
-        }
-
         $plans  = $store->plan($prodDir, 'HEAD', $sourceDir, $before);
         $copied = false;
-        $this->doSomethingTitle('Dépendances:');
+        $this->io->stepTitle('Dépendances:');
         if ([] === $plans) {
-            $this->ok('aucun dossier de dépendances (' . Dependency::folders() . ')');
+            $this->io->ok('aucun dossier de dépendances (' . Dependency::folders() . ')');
         }
 
         foreach ($plans as $plan) {
             $dir  = $plan->dependency->value . '/';
             $lock = $plan->dependency->lockFile();
+            $this->log(sprintf(
+                '%s attendu %s, en place %s (dossier %s), avant %s, source %s, archive %s',
+                $dir,
+                $plan->wanted ?? '—',
+                $plan->installed ?? 'inconnu',
+                $plan->presentInProd ? 'présent' : 'absent',
+                $plan->previous ?? '—',
+                $plan->source ?? 'aucune',
+                $plan->archived ? 'présente' : 'absente',
+            ));
 
             if (null === $plan->wanted) {
-                $this->ok("{$dir} : {$lock} n'est pas versionné, rien à suivre");
+                $this->io->ok("{$dir} : {$lock} n'est pas versionné, rien à suivre");
             } elseif ($plan->isUpToDate()) {
-                $this->ok("{$dir} : à jour ({$lock} {$plan->wanted})");
+                $this->io->ok("{$dir} : à jour ({$lock} {$plan->wanted})");
             } elseif (!$plan->isAvailable()) {
-                $io->warning(
+                $this->io->warning(
                     "{$dir} : la version qu'attend le code ({$lock} {$plan->wanted}) n'est ni dans le dossier décompressé,\n"
                     . 'ni dans ' . DependencyStore::STORE_DIR . '. '
                     . (null === $sourceDir
@@ -254,10 +148,10 @@ abstract class AbstractGitCommand extends Command
                         : "Le dossier décompressé n'a pas cette version : refaites l'archive (« mergit:pack ») après « composer install »."),
                 );
             } else {
-                $io->writeln("   {$dir} — " . self::dependencyReason($plan));
-                if ($this->confirm($input, "Copier {$dir} dans la prod ?")) {
+                $this->io->detail("{$dir} — " . self::dependencyReason($plan));
+                if ($this->io->confirm("Copier {$dir} dans la prod ?")) {
                     $archive = $plan->dependency->archiveName($plan->wanted);
-                    $this->step(
+                    $this->io->step(
                         "Mise en place de {$dir}:",
                         static fn (): array => $store->install($prodDir, $plan),
                         static fn (array $pruned): string => "en place (archive {$archive})"
@@ -284,15 +178,10 @@ abstract class AbstractGitCommand extends Command
      *
      * @return bool False si une commande de la prod a échoué (l'erreur est affichée).
      */
-    protected function offerAssetsAndCache(InputInterface $input, ProdConsole $console, string $prodDir, ?string $before, array $postDeploy = []): bool
+    protected function offerAssetsAndCache(ProdConsole $console, string $prodDir, ?string $before, array $postDeploy = []): bool
     {
-        $io = $this->io;
-        if (null === $io) {
-            return true;
-        }
-
         if (!$console->isAvailable($prodDir)) {
-            $io->note('bin/console ou vendor/ absent de la prod : asset-map:compile, cache:clear et les commandes post_deploy ne peuvent pas y être lancés.');
+            $this->io->note('bin/console ou vendor/ absent de la prod : asset-map:compile, cache:clear et les commandes post_deploy ne peuvent pas y être lancés.');
 
             return true;
         }
@@ -300,22 +189,22 @@ abstract class AbstractGitCommand extends Command
         $ok = true;
         if ($console->usesAssetMapper($prodDir)) {
             $hint = $console->assetsChanged($prodDir, $before) ? ' (recommandé : importmap.php ou assets/ ont changé)' : '';
-            if ($this->confirm($input, "Recompiler les assets dans public/ (asset-map:compile) ?{$hint}")) {
+            if ($this->io->confirm("Recompiler les assets dans public/ (asset-map:compile) ?{$hint}")) {
                 $ok = $this->runProdConsole($console, $prodDir, 'asset-map:compile');
             }
         }
-        if ($this->confirm($input, 'Vider le cache de la prod (cache:clear) ?')) {
+        if ($this->io->confirm('Vider le cache de la prod (cache:clear) ?')) {
             $ok = $this->runProdConsole($console, $prodDir, 'cache:clear') && $ok;
         }
 
         foreach ($postDeploy as $index => $command) {
-            if (!$this->confirm($input, "Lancer « php bin/console {$command} » dans la prod ?")) {
+            if (!$this->io->confirm("Lancer « php bin/console {$command} » dans la prod ?")) {
                 continue;
             }
             if (!$this->runProdConsole($console, $prodDir, $command)) {
                 $left = \array_slice($postDeploy, $index + 1);
                 if ([] !== $left) {
-                    $io->note("Commandes post_deploy non proposées après cet échec : " . implode(', ', $left));
+                    $this->io->note("Commandes post_deploy non proposées après cet échec : " . implode(', ', $left));
                 }
 
                 return false;
@@ -333,7 +222,7 @@ abstract class AbstractGitCommand extends Command
     private function runProdConsole(ProdConsole $console, string $prodDir, string $command): bool
     {
         $args    = preg_split('/\s+/', trim($command), -1, \PREG_SPLIT_NO_EMPTY) ?: [$command];
-        $process = $this->step(
+        $process = $this->io->step(
             "php bin/console {$command}:",
             fn (): Process => $console->run($prodDir, $args),
             static fn (Process $process): string => $process->isSuccessful() ? 'fait' : 'échec',
@@ -341,15 +230,60 @@ abstract class AbstractGitCommand extends Command
         $detail = OutputFormatter::escape(trim($process->getErrorOutput() ?: $process->getOutput()));
 
         if (!$process->isSuccessful()) {
-            $this->io?->error("« php bin/console {$command} » a échoué dans la prod :\n{$detail}");
+            $this->io->error("« php bin/console {$command} » a échoué dans la prod :\n{$detail}");
 
             return false;
         }
-        if ($this->io?->isVeryVerbose() && '' !== $detail) {
-            $this->io->writeln('    ' . str_replace("\n", "\n    ", $detail));
+        if ($this->io->isVeryVerbose() && '' !== $detail) {
+            $this->io->detail($detail);
         }
 
         return true;
+    }
+
+    /** Clôt le journal et l'annonce ; s'il n'a pas pu être écrit, n'affiche rien. */
+    private function endJournal(Journal $journal, OutputInterface $output, int $status): void
+    {
+        if (Command::SUCCESS !== $status) {
+            $this->journalGit?->journalState();
+        }
+        $journal->finish($status);
+
+        if (null !== $journal->path()) {
+            $line = 'Journal ' . $journal->code() . ' : ' . OutputFormatter::escape($journal->path());
+            $output->writeln(Command::SUCCESS === $status ? "<fg=gray>{$line}</>" : "<comment>{$line}</comment>");
+        }
+    }
+
+    /** @return array<string, string> Ce qui change d'un poste ou d'un lancement à l'autre. */
+    private function journalContext(InputInterface $input): array
+    {
+        $package  = 'clchevrin/prod-mergit';
+        $settings = "{$this->projectDir}/" . ConfigWriter::SETTINGS_FILE;
+        $free     = @disk_free_space($this->projectDir);
+
+        return [
+            'commande'          => (string) $input,
+            'mergit'            => InstalledVersions::isInstalled($package) ? InstalledVersions::getPrettyVersion($package) . ' ' . InstalledVersions::getReference($package) : '?',
+            'php'               => \PHP_VERSION . ' (' . \PHP_BINARY . ', ' . (php_ini_loaded_file() ?: 'sans php.ini') . ', mémoire ' . \ini_get('memory_limit') . ')',
+            'système'           => php_uname('s') . ' ' . php_uname('r') . ' ' . php_uname('v') . ', utilisateur ' . get_current_user(),
+            'dossier du projet' => $this->projectDir,
+            'dossier courant'   => getcwd() ?: '?',
+            'place libre'       => false === $free ? '?' : round($free / 1024 ** 3, 1) . ' Go',
+            'interactif'        => $input->isInteractive() ? 'oui' : 'non',
+            'MERGIT_RELAY_DIR'  => self::variable('MERGIT_RELAY_DIR'),
+            'MERGIT_TARGET_DIR' => self::variable('MERGIT_TARGET_DIR'),
+            'APP_ENV'           => self::variable('APP_ENV'),
+            'réglages'          => is_file($settings) ? "\n" . file_get_contents($settings) : 'pas de ' . ConfigWriter::SETTINGS_FILE,
+        ];
+    }
+
+    /** @return string Valeur d'une variable d'environnement, telle que la lit {@see MergitContext}. */
+    private static function variable(string $name): string
+    {
+        $value = $_ENV[$name] ?? $_SERVER[$name] ?? getenv($name);
+
+        return \is_string($value) && '' !== $value ? $value : '(absente)';
     }
 
     /** @return string Pourquoi une copie est proposée. */

@@ -73,17 +73,22 @@ final class MergeSimulator
         if ($created) {
             $this->git->initRepository($prodDir);
         }
+        DependencyStore::excludeFrom($this->git, $prodDir);
 
         $this->git->setRemote($prodDir, $remote, $relayDir);
         $this->fetch($prodDir, $remote, $delivery);
+        $history = new ProdHistory($this->git);
+        $history->adoptIgnore($prodDir, $delivery);
 
-        // L'état réel de la prod : HEAD s'il n'y a rien en attente, sinon un commit temporaire qui l'inclut.
+        // L'état réel de la prod : HEAD s'il n'y a rien en attente, sinon un commit temporaire qui l'inclut. Sans HEAD
+        // (.git disparu), ce commit repart si possible de la dernière livraison déployée.
         $head         = $this->head($prodDir);
+        $start        = null === $head ? $history->startingPoint($prodDir) : null;
         $tree         = $this->snapshot->tree($prodDir);
         $localChanges = null !== $head && $tree !== $this->git->mustRun(['rev-parse', "{$head}^{tree}"], $prodDir, 'Lecture de la prod impossible.');
         $prod         = null !== $head && !$localChanges
             ? $head
-            : $this->snapshot->commit($prodDir, $tree, $head, 'Simulation mergit : état actuel de la prod (commit temporaire)');
+            : $this->snapshot->commit($prodDir, $tree, $head ?? $start, 'Simulation mergit : état actuel de la prod (commit temporaire)');
 
         // Sans ancêtre commun (premier déploiement, .git recréé), git refuse de fusionner si on ne l'y autorise pas.
         $unrelated = !$this->git->run(['merge-base', $prod, $delivery], $prodDir)->isSuccessful();
@@ -98,6 +103,7 @@ final class MergeSimulator
         $result    = explode("\0", $output, 2)[0];
         $conflicts = $this->inspector->predict($prodDir, $output);
         $changes   = $this->changes($prodDir, $prod, $result, self::conflictedPaths($conflicts));
+        $drift     = $this->changes($prodDir, $delivery, $result, self::conflictedPaths($conflicts), renames: false);
         $files     = $this->git->mustRun(['ls-tree', '-r', '-z', '--name-only', $prod], $prodDir, 'Lecture de la prod impossible.');
 
         return new Simulation(
@@ -112,6 +118,9 @@ final class MergeSimulator
             $created,
             \count(self::split($files)),
             $head,
+            $drift['deleted'],
+            $drift['modified'],
+            $start,
         );
     }
 
@@ -137,17 +146,18 @@ final class MergeSimulator
     }
 
     /**
-     * Classe ce qui change entre la prod et le résultat de la fusion, hors fichiers en conflit.
+     * Classe ce qui change entre un état (la prod, ou la livraison) et le résultat de la fusion, hors fichiers en conflit.
      *
      * @param list<string> $conflicted Chemins déjà comptés comme conflits.
+     * @param bool $renames False pour compter un renommage comme une suppression et un ajout.
      *
      * @return array{added: list<string>, modified: list<string>, deleted: list<string>, renamed: list<array{from: string, to: string}>}
      *
      * @throws DeploymentException
      */
-    private function changes(string $prodDir, string $prod, string $result, array $conflicted): array
+    private function changes(string $prodDir, string $from, string $result, array $conflicted, bool $renames = true): array
     {
-        $diff    = $this->git->mustRun(['diff-tree', '-r', '-z', '--name-status', '-M', $prod, $result], $prodDir, 'Comparaison avec la prod impossible.');
+        $diff    = $this->git->mustRun(['diff-tree', '-r', '-z', '--name-status', $renames ? '-M' : '--no-renames', $from, $result], $prodDir, 'Comparaison avec la prod impossible.');
         $fields  = explode("\0", $diff);
         $changes = ['added' => [], 'modified' => [], 'deleted' => [], 'renamed' => []];
 

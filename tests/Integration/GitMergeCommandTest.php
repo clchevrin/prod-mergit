@@ -355,6 +355,34 @@ final class GitMergeCommandTest extends GitWorkspaceTestCase
         self::assertStringContainsString('vendor/ : à jour', $again->getDisplay());
     }
 
+    public function testAProdWhoseGitWasDeletedIsLinkedBackWithoutTouchingItsFiles(): void
+    {
+        // Prod installée avec son vendor/, puis .git supprimé des deux côtés ; rien d'autre n'a changé.
+        $this->appWithVendor('v1');
+        $install = $this->merge([], ['o', 'o', 'n']);
+        self::assertSame(Command::SUCCESS, $install->getStatusCode(), $install->getDisplay());
+        $this->deleteGit($this->source);
+        $this->deleteGit($this->prod);
+
+        $tester  = $this->merge([], ['o', 'n']);
+        $display = $tester->getDisplay();
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $display);
+        self::assertStringContainsString('son historique git a disparu', $display);
+        self::assertStringContainsString('vendor/ : à jour', $display, 'Le registre des dépendances a survécu.');
+        self::assertSame('Baseline prod', $this->gitOutput(['log', '-1', '--format=%s'], $this->prod));
+        self::assertSame($this->gitOutput(['rev-parse', 'refs/heads/main'], $this->relay), $this->gitOutput(['rev-parse', 'HEAD^1'], $this->prod), 'L’historique repart de la livraison déployée.');
+        self::assertStringNotContainsString('.mergit', $this->gitOutput(['ls-tree', '-r', '--name-only', 'HEAD'], $this->prod), 'Les archives de vendor/ n’entrent pas dans git.');
+        self::assertTrue((new ProdMerger(new GitRunner()))->isProd($this->prod));
+
+        // L'historique est rétabli : une ligne modifiée en dév seulement passe sans conflit.
+        $this->writeFile($this->source, 'src/App.php', "v2\n");
+        $next = $this->merge([], ['o', 'n']);
+
+        self::assertStringContainsString('Prod à jour', $next->getDisplay());
+        self::assertSame("v2\n", self::text($this->prod . '/src/App.php'));
+    }
+
     public function testAfterAConflictTheAuditLaunchedFromProdFindsTheDependenciesAndRunsPostDeploy(): void
     {
         // Prod installée en v1, avec son vendor/.
@@ -497,6 +525,17 @@ final class GitMergeCommandTest extends GitWorkspaceTestCase
         $this->git(['clone', '--quiet', $this->relay, $this->prod], $this->workspace);
         $this->git(['config', 'user.name', 'prod-mergit tests'], $this->prod);
         $this->git(['config', 'user.email', 'tests@example.invalid'], $this->prod);
+    }
+
+    /** Supprime le .git d'un dossier (git y laisse des fichiers en lecture seule, que Windows refuse de supprimer). */
+    private function deleteGit(string $dir): void
+    {
+        $files = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator("{$dir}/.git", \FilesystemIterator::SKIP_DOTS));
+        foreach ($files as $file) {
+            \assert($file instanceof \SplFileInfo);
+            @chmod($file->getPathname(), 0o777);
+        }
+        $this->filesystem->remove("{$dir}/.git");
     }
 
     /** @return string Valeur d'un trailer du dernier commit de la prod. */

@@ -89,10 +89,10 @@ final class DependencyStore
 
         foreach (Dependency::cases() as $dependency) {
             $dir      = $dependency->value;
-            $inSource = null !== $sourceDir && is_dir("{$sourceDir}/{$dir}");
-            $inProd   = is_dir("{$prodDir}/{$dir}");
+            $inSource = null !== $sourceDir && self::isPresent($sourceDir, $dependency);
+            $inProd   = self::isPresent($prodDir, $dependency);
             $wanted   = $this->version($prodDir, $commit, $dependency);
-            $archived = null !== $wanted && is_file($this->archive($prodDir, $dependency, $wanted));
+            $archived = null !== $wanted && self::isReadable($this->archive($prodDir, $dependency, $wanted));
             if (!$inSource && !$inProd && !isset($registry[$dir]) && !$archived) {
                 continue;
             }
@@ -137,7 +137,7 @@ final class DependencyStore
         $archive    = $this->archive($prodDir, $dependency, $wanted);
         $this->prepare($prodDir);
 
-        if (!is_file($archive)) {
+        if (!self::isReadable($archive)) {
             $source = $plan->source ?? throw new DeploymentException(
                 "Aucune copie de {$dir}/ en version {$wanted} : ni dans le dossier décompressé, ni dans " . self::STORE_DIR . '.',
             );
@@ -175,7 +175,7 @@ final class DependencyStore
         @touch($archive);
 
         // Dossier qui n'était pas passé par mergit : gardé pour le rollback, sous la version d'avant le déploiement.
-        if ($hadOld && null === $plan->installed && null !== $plan->previous && $plan->previous !== $wanted) {
+        if ($hadOld && $plan->presentInProd && null === $plan->installed && null !== $plan->previous && $plan->previous !== $wanted) {
             $previous = $this->archive($prodDir, $dependency, $plan->previous);
             if (!is_file($previous)) {
                 $this->zip($old, $previous, "{$dir} {$plan->previous}");
@@ -306,16 +306,22 @@ final class DependencyStore
             throw new DeploymentException("Préparation de .mergit/ impossible dans la prod :\n" . $e->getMessage());
         }
 
-        if (!file_exists("{$prodDir}/.git")) {
-            return;
+        if (file_exists("{$prodDir}/.git")) {
+            self::excludeFrom($this->git, $prodDir);
         }
+    }
 
-        $exclude = $this->git->gitPath($prodDir, 'info/exclude');
-        $content = is_file($exclude) ? (string) file_get_contents($exclude) : '';
-        if (1 !== preg_match('#^/\.mergit/\s*$#m', $content)) {
-            $this->filesystem->mkdir(\dirname($exclude));
-            file_put_contents($exclude, rtrim($content) . "\n# Archives des dépendances et dossiers de travail de prod-mergit\n/.mergit/\n");
-        }
+    /**
+     * Exclut « .mergit/ » de git dans la prod : à appeler avant tout inventaire de ses fichiers.
+     *
+     * Cas concret : le .git de la prod a été supprimé, et l'exclusion avec lui. Sans la reposer, la « Baseline prod »
+     * embarquerait les archives de vendor/, des centaines de Mo.
+     *
+     * @throws DeploymentException
+     */
+    public static function excludeFrom(GitRunner $git, string $prodDir): void
+    {
+        $git->exclude($prodDir, '/.mergit/', 'Archives des dépendances et dossiers de travail de prod-mergit');
     }
 
     /**
@@ -354,6 +360,20 @@ final class DependencyStore
             throw new DeploymentException("Écriture de l'archive impossible :\n  {$archive}");
         }
     }
+
+    /**
+     * @return bool True si le dossier est là. Vide, il compte comme absent (un vendor/ vidé à la main est à remettre), sauf
+     *              assets/vendor/ : une appli dont l'importmap ne télécharge aucun paquet l'a normalement vide.
+     */
+    private static function isPresent(string $projectDir, Dependency $dependency): bool
+    {
+        $dir = "{$projectDir}/{$dependency->value}";
+
+        return is_dir($dir) && (Dependency::AssetsVendor === $dependency || [] !== array_diff(scandir($dir) ?: [], ['.', '..']));
+    }
+
+    /** @return bool True si l'archive existe et s'ouvre. Abîmée, elle est traitée comme absente : elle sera refaite depuis B, ou signalée. */
+    private static function isReadable(string $archive): bool { return is_file($archive) && true === (new \ZipArchive())->open($archive, \ZipArchive::RDONLY); }
 
     /** @throws DeploymentException */
     private function unzip(string $archive, string $dir): void

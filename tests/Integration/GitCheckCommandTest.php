@@ -59,6 +59,10 @@ final class GitCheckCommandTest extends GitWorkspaceTestCase
         $display = $tester->getDisplay();
 
         self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $display);
+        self::assertStringContainsString(
+            "Environnement:\n  ✓ lancé depuis {$this->source} (projet à livrer)\n  ✓ MERGIT_RELAY_DIR : {$this->relay}\n  ✓ MERGIT_TARGET_DIR : {$this->prod}\nProjet:\n",
+            str_replace(\PHP_EOL, "\n", $display),
+        );
         self::assertStringContainsString('il sera créé au premier « mergit:merge »', $display);
         self::assertStringContainsString("nouvelle prod : le dossier n'existe pas", $display);
         self::assertStringContainsString('première livraison', $display);
@@ -164,7 +168,7 @@ final class GitCheckCommandTest extends GitWorkspaceTestCase
 
         self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $display);
         self::assertStringContainsString('(la prod elle-même)', $display);
-        self::assertStringNotContainsString('MERGIT_RELAY_DIR est absente', $display);
+        self::assertStringNotContainsString('MERGIT_', $display, 'Depuis la prod, les chemins du serveur ne sont pas attendus.');
     }
 
     public function testOnTheDevMachineTheServerPathsAreMissing(): void

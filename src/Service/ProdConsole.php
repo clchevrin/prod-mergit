@@ -29,8 +29,11 @@ use Symfony\Component\Process\Process;
  */
 final class ProdConsole
 {
-    /** @param GitRunner $git Exécution de git. */
-    public function __construct(private readonly GitRunner $git) {}
+    /**
+     * @param GitRunner $git Exécution de git.
+     * @param Journal|null $journal Journal où noter chaque commande et sa sortie complète ; null = aucun.
+     */
+    public function __construct(private readonly GitRunner $git, private readonly ?Journal $journal = null) {}
 
     /** @return bool True si la prod peut exécuter son bin/console : le fichier existe et vendor/ est en place. */
     public function isAvailable(string $prodDir): bool { return is_file("{$prodDir}/bin/console") && is_file("{$prodDir}/vendor/autoload.php"); }
@@ -59,7 +62,9 @@ final class ProdConsole
     {
         $process = new Process([\PHP_BINARY, 'bin/console', ...$args, '--no-interaction'], $prodDir, self::environment());
         $process->setTimeout(null);
+        $startedAt = microtime(true);
         $process->run();
+        $this->journal?->process('console', ['php', 'bin/console', ...$args], $prodDir, $process, $startedAt);
 
         return $process;
     }

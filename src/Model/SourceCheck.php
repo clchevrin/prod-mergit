@@ -36,4 +36,7 @@ enum SourceCheck: string
 
     /** B n'a aucun commit (archive sans .git) : vérification impossible. */
     case NoHistory = 'no-history';
+
+    /** B a un historique, mais ne connaît pas du tout ce commit (.git recréé, ou poste en retard) : à confirmer par la personne. */
+    case Unknown = 'unknown';
 }

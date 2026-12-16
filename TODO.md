@@ -78,7 +78,7 @@ Toutes respectent la verbosité (`-v` : commandes git exécutées ; `-vv` : leur
 4. **Garde-fou multi-poste** (problème existant, aggravé par la commande unique) :
    aujourd'hui `push` fait un `reset --soft` sur le sommet du relais, donc le push est
    toujours un fast-forward. Cas concret : Clément livre une v2 (ajoute `Export.php`,
-   modifie `FactureController.php`) ; un autre poste packe depuis une branche sans la v2
+   modifie `ContactController.php`) ; un autre poste packe depuis une branche sans la v2
    → son commit annule silencieusement la modification du contrôleur, et la prod se
    retrouve à moitié dans chaque version.
    Solution : chaque commit de livraison porte le trailer `Source-HEAD: <sha du HEAD de B>`.
@@ -200,9 +200,21 @@ Toutes respectent la verbosité (`-v` : commandes git exécutées ; `-vv` : leur
     Chemins (vides = non écrits) dans `.env.local`, modifié ligne à ligne (créé s'il manque,
     valeurs entre apostrophes avec des `/`) ; réglages dans le YAML, réécrit en entier après
     avertissement ; valeurs en place proposées par défaut (Entrée garde, `-` vide) ; listes
-    séparées par des virgules. YAML généré sans `symfony/yaml`. `.env.local` n'est **pas** à
+    séparées par `|` et aide de chaque question sur `?` (15/12). YAML généré sans `symfony/yaml`. `.env.local` n'est **pas** à
     exclure de l'archive (tout part dans le zip, le `.gitignore` décide de ce qui est livré).
     `dependencies.keep` devient un nœud scalaire validé (`~` accepté).
+26. **Journal** (15/12) : un fichier par lancement dans `var/log/mergit/`, avec un code court dans son
+    nom, annoncé en fin de commande. Cas concret : « nothing to commit » pendant une fusion, dont la
+    cause avait disparu au moment de relancer. Écrit par `GitRunner`, `ProdConsole` et `MergitStyle`,
+    pas par les commandes ; branché par `AbstractGitCommand::useJournal()` (`#[Required]`) ;
+    `$this->log()` pour un détail interne.
+27. **Résistance à la casse** (15/12) : suppressions et dégâts faits hors de mergit, rejoués par
+    `BrokenEnvironmentTest`. `ProdHistory` note la dernière livraison dans `.mergit/livraison` et en
+    garde une copie (`livraison.bundle`) : `.git` de la prod et relais se reconstruisent l'un l'autre.
+    Fichiers effacés en prod listés, remise en place proposée. Dépôt abîmé : arrêt, avec la marche à
+    suivre. Git ne remonte jamais au-dessus du dossier demandé (`GIT_CEILING_DIRECTORIES`).
+    Le garde-fou `Source-HEAD` (décision « sans échappatoire ») pose désormais la question quand
+    l'archive ne connaît pas du tout le commit ; il bloque toujours quand elle le connaît.
 
 ## Déroulé cible de `mergit:merge` (lancé depuis B)
 

@@ -37,6 +37,10 @@ final class Simulation
      * @param bool $repositoryCreated True si la simulation a dû créer le .git de la prod (aucun commit, aucun fichier touché).
      * @param int $prodFiles Fichiers de la prod pris en compte (suivis, ou non ignorés pour une prod sans historique) ; 0 pour une nouvelle prod.
      * @param string|null $prodHead Dernier commit de la prod, null si elle n'en a aucun.
+     * @param list<string> $missing Fichiers de la livraison effacés sur le serveur, que la fusion ne remettrait pas : pour git, la
+     *                              prod a choisi de les supprimer. Cas concret : src/Contact.php effacé par erreur en prod.
+     * @param list<string> $kept Fichiers modifiés sur le serveur, qui resteraient différents de la livraison.
+     * @param string|null $startingPoint Livraison retrouvée, d'où repart l'historique d'une prod dont le .git a disparu.
      */
     public function __construct(
         public readonly ProdState $prodState,
@@ -50,6 +54,9 @@ final class Simulation
         public readonly bool $repositoryCreated = false,
         public readonly int $prodFiles = 0,
         public readonly ?string $prodHead = null,
+        public readonly array $missing = [],
+        public readonly array $kept = [],
+        public readonly ?string $startingPoint = null,
     ) {}
 
     /** @return int Nombre de fichiers changés sans conflit. */

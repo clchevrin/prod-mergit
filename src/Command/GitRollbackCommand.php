@@ -32,7 +32,6 @@ use Symfony\Component\Console\Formatter\OutputFormatter;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
-use Symfony\Component\Console\Style\SymfonyStyle;
 
 /**
  * Ramène la prod à l'état d'avant le dernier déploiement ; « --annuler » revient sur le dernier rollback.
@@ -97,35 +96,41 @@ final class GitRollbackCommand extends AbstractGitCommand
      */
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
-        $io   = $this->initIo($input, $output);
+        $this->initIo($input, $output);
         $undo = true === $input->getOption('annuler');
         $this->runner->useOutput($output);
-        $io->title($undo ? 'Annulation du dernier rollback' : "Retour à l'état d'avant le dernier déploiement");
+        $this->io->title($undo ? 'Annulation du dernier rollback' : "Retour à l'état d'avant le dernier déploiement");
 
         try {
-            $this->ok('git ' . $this->runner->ensureSupported());
+            $this->io->ok('git ' . $this->runner->ensureSupported());
         } catch (GitUnavailableException $e) {
-            $io->error($e->getMessage());
+            $this->io->error($e->getMessage());
 
             return Command::FAILURE;
         }
 
         $prod = $this->context->targetDir();
-        $this->ioMap(['prod' => $prod]);
-        $io->newLine();
+        $this->io->map(['prod' => $prod]);
+        $this->io->newLine();
 
+        $damage = $this->merger->damage($prod);
+        if (null !== $damage) {
+            $this->io->error($damage);
+
+            return Command::FAILURE;
+        }
         if ($this->context->targetIsProject() && !$this->merger->isProd($prod)) {
-            $io->error(self::NOT_A_PROD);
+            $this->io->error(self::NOT_A_PROD);
 
             return Command::FAILURE;
         }
         if (!file_exists("{$prod}/.git")) {
-            $io->error("La prod n'est pas un dépôt git : il n'y a rien à ramener en arrière.\n  {$prod}");
+            $this->io->error("La prod n'est pas un dépôt git : il n'y a rien à ramener en arrière.\n  {$prod}");
 
             return Command::FAILURE;
         }
         if ($this->merger->mergeInProgress($prod)) {
-            $io->error(
+            $this->io->error(
                 "Une fusion est en cours dans la prod : il n'y a pas de déploiement terminé à annuler.\n"
                 . "  - pour la terminer  : php bin/console mergit:audit\n"
                 . '  - pour l’abandonner : php bin/console mergit:merge --abort',
@@ -135,49 +140,49 @@ final class GitRollbackCommand extends AbstractGitCommand
         }
 
         try {
-            return $undo ? $this->undo($input, $io, $prod) : $this->rollBack($input, $io, $prod);
+            return $undo ? $this->undo($prod) : $this->rollBack($prod);
         } catch (DeploymentException $e) {
-            $io->error($e->getMessage());
+            $this->io->error($e->getMessage());
 
             return Command::FAILURE;
         }
     }
 
     /** @throws DeploymentException */
-    private function rollBack(InputInterface $input, SymfonyStyle $io, string $prod): int
+    private function rollBack(string $prod): int
     {
         $merge = $this->rollback->lastMerge($prod);
         if (null === $merge) {
-            $io->success("Aucun déploiement à annuler : la prod n'a encore reçu aucune fusion.");
+            $this->io->success("Aucun déploiement à annuler : la prod n'a encore reçu aucune fusion.");
 
             return Command::SUCCESS;
         }
 
         $target = $this->runner->mustRun(['rev-parse', "{$merge}^1"], $prod, "Lecture de l'état d'avant le déploiement impossible.");
-        $this->ioMap(['déploiement annulé' => $this->describe($merge, $prod), 'état visé         ' => $this->describe($target, $prod)]);
+        $this->io->map(['déploiement annulé' => $this->describe($merge, $prod), 'état visé         ' => $this->describe($target, $prod)]);
 
-        return $this->goTo($input, $io, $prod, $target, ProdRollback::TAG_PREFIX, "Revenir à l'état d'avant ce déploiement ?");
+        return $this->goTo($prod, $target, ProdRollback::TAG_PREFIX, "Revenir à l'état d'avant ce déploiement ?");
     }
 
     /** @throws DeploymentException */
-    private function undo(InputInterface $input, SymfonyStyle $io, string $prod): int
+    private function undo(string $prod): int
     {
         $tag = $this->rollback->lastRollbackTag($prod);
         if (null === $tag) {
-            $io->success("Aucun rollback à annuler : la prod n'a pas de tag « " . ProdRollback::TAG_PREFIX . '… ».');
+            $this->io->success("Aucun rollback à annuler : la prod n'a pas de tag « " . ProdRollback::TAG_PREFIX . '… ».');
 
             return Command::SUCCESS;
         }
 
         $target = $this->runner->mustRun(['rev-parse', "{$tag}^{commit}"], $prod, "Lecture du tag « {$tag} » impossible.");
         if ($target === $this->runner->mustRun(['rev-parse', 'HEAD'], $prod, 'Lecture de la prod impossible.')) {
-            $io->success("La prod est déjà à l'état du tag « {$tag} » : rien à annuler.");
+            $this->io->success("La prod est déjà à l'état du tag « {$tag} » : rien à annuler.");
 
             return Command::SUCCESS;
         }
-        $this->ioMap(['tag' => $tag, 'état visé' => $this->describe($target, $prod)]);
+        $this->io->map(['tag' => $tag, 'état visé' => $this->describe($target, $prod)]);
 
-        return $this->goTo($input, $io, $prod, $target, ProdRollback::UNDO_TAG_PREFIX, "Revenir à l'état d'avant le rollback (« {$tag} ») ?");
+        return $this->goTo($prod, $target, ProdRollback::UNDO_TAG_PREFIX, "Revenir à l'état d'avant le rollback (« {$tag} ») ?");
     }
 
     /**
@@ -187,7 +192,7 @@ final class GitRollbackCommand extends AbstractGitCommand
      *
      * @throws DeploymentException
      */
-    private function goTo(InputInterface $input, SymfonyStyle $io, string $prod, string $target, string $tagPrefix, string $question): int
+    private function goTo(string $prod, string $target, string $tagPrefix, string $question): int
     {
         $removed = array_values(array_filter(explode("\n", $this->runner->mustRun(
             ['log', '--first-parent', '--format=%h %s', "{$target}..HEAD"],
@@ -195,12 +200,12 @@ final class GitRollbackCommand extends AbstractGitCommand
             "Lecture de l'historique de la prod impossible.",
         ))));
         if ([] !== $removed) {
-            $io->newLine();
-            $this->doSomethingTitle('Commits quittés (gardés par un tag, rien n’est perdu):');
-            $io->listing($this->truncate(array_map(OutputFormatter::escape(...), $removed)));
+            $this->io->newLine();
+            $this->io->stepTitle('Commits quittés (gardés par un tag, rien n’est perdu):');
+            $this->io->shortListing(array_map(OutputFormatter::escape(...), $removed));
         }
-        if ('' !== $this->runner->mustRun(['status', '--porcelain', '--untracked-files=no'], $prod, 'Lecture de la prod impossible.')) {
-            $io->note(
+        if ($this->merger->hasLocalChanges($prod, untracked: false)) {
+            $this->io->note(
                 "Des fichiers modifiés sur le serveur seront d'abord commités (« Delta prod ») : le tag les garde.\n"
                 . 'Les fichiers non suivis (documents déposés, etc.) ne sont ni commités ni touchés.',
             );
@@ -212,37 +217,37 @@ final class GitRollbackCommand extends AbstractGitCommand
             static fn (DependencyPlan $plan): bool => self::needsRestore($plan) && !$plan->archived,
         ));
 
-        if (!$this->confirm($input, $question)) {
-            $io->note("Rien n'a été modifié.");
+        if (!$this->io->confirm($question)) {
+            $this->io->note("Rien n'a été modifié.");
 
             return Command::SUCCESS;
         }
-        if ([] !== $missing && !$this->acceptMissing($io, $missing)) {
-            $io->note("Rollback annulé : rien n'a été modifié.");
+        if ([] !== $missing && !$this->acceptMissing($missing)) {
+            $this->io->note("Rollback annulé : rien n'a été modifié.");
 
             return Command::SUCCESS;
         }
 
         $before = $this->runner->mustRun(['rev-parse', 'HEAD'], $prod, 'Lecture de la prod impossible.');
-        $this->step(
+        $this->io->step(
             'Modifications faites sur le serveur:',
             fn (): ?string => $this->merger->recordLocalChanges($prod, untracked: false),
             static fn (?string $sha): string => null === $sha ? 'aucune' : 'commitées (« Delta prod » ' . substr($sha, 0, 7) . ')',
         );
-        $tag = $this->step(
+        $tag = $this->io->step(
             'Retour arrière:',
             fn (): string => $this->rollback->resetTo($prod, $target, $tagPrefix),
             static fn (string $tag): string => "tag « {$tag} » posé sur l'état quitté, prod ramenée à " . substr($target, 0, 7),
         );
 
         $this->restoreDependencies($prod, $before);
-        $ok = $this->offerAssetsAndCache($input, $this->console, $prod, $before);
+        $ok = $this->offerAssetsAndCache($this->console, $prod, $before);
 
-        $io->success("Prod ramenée à l'état visé. L'état quitté est gardé par le tag « {$tag} ».");
-        $io->writeln(ProdRollback::TAG_PREFIX === $tagPrefix
+        $this->io->success("Prod ramenée à l'état visé. L'état quitté est gardé par le tag « {$tag} ».");
+        $this->io->writeln(ProdRollback::TAG_PREFIX === $tagPrefix
             ? 'Pour revenir sur ce rollback : <comment>php bin/console mergit:rollback --annuler</comment>'
             : "Pour revenir sur cette annulation : <comment>git reset --hard {$tag}</comment> dans la prod.");
-        $io->newLine();
+        $this->io->newLine();
 
         return $ok ? Command::SUCCESS : Command::FAILURE;
     }
@@ -254,16 +259,16 @@ final class GitRollbackCommand extends AbstractGitCommand
      *
      * @return bool True pour ramener le code quand même (dépendances actuelles gardées).
      */
-    private function acceptMissing(SymfonyStyle $io, array $missing): bool
+    private function acceptMissing(array $missing): bool
     {
         $lines = array_map(
             static fn (DependencyPlan $plan): string => "{$plan->dependency->value}/ : la version qu'attend le code visé ({$plan->dependency->lockFile()} {$plan->wanted})"
                 . ' n’est plus dans ' . DependencyStore::STORE_DIR,
             $missing,
         );
-        $io->warning(implode("\n", $lines));
+        $this->io->warning(implode("\n", $lines));
 
-        return self::KEEP === $io->choice('Que faire ?', [self::CANCEL, self::KEEP], self::CANCEL);
+        return self::KEEP === $this->io->choice('Que faire ?', [self::CANCEL, self::KEEP], self::CANCEL);
     }
 
     /**
@@ -282,12 +287,12 @@ final class GitRollbackCommand extends AbstractGitCommand
                 continue;
             }
             if (!$plan->archived) {
-                $this->io?->warning("{$dir} gardé dans sa version actuelle : celle qu'attend le code n'est plus archivée.");
+                $this->io->warning("{$dir} gardé dans sa version actuelle : celle qu'attend le code n'est plus archivée.");
 
                 continue;
             }
 
-            $this->step(
+            $this->io->step(
                 "Restauration de {$dir}:",
                 function () use ($prod, $plan): bool {
                     $this->dependencies->install($prod, $plan);

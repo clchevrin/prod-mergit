@@ -46,7 +46,7 @@ final class ConfigWriter
         $eol     = str_contains($content, "\r\n") ? "\r\n" : "\n";
 
         foreach ($values as $name => $value) {
-            $line    = "{$name}=" . self::quote($value);
+            $line    = self::envLine($name, $value);
             $pattern = '/^[ \t]*(?:export[ \t]+)?' . preg_quote($name, '/') . '[ \t]*=[^\r\n]*/m';
             if (1 === preg_match($pattern, $content)) {
                 $content = (string) preg_replace($pattern, str_replace(['\\', '$'], ['\\\\', '\\$'], $line), $content);
@@ -59,6 +59,9 @@ final class ConfigWriter
             throw new DeploymentException("Écriture impossible :\n  {$file}");
         }
     }
+
+    /** @return string Ligne de .env.local telle qu'écrite : « NOM='valeur' », ou « NOM= » pour une valeur vide. */
+    public static function envLine(string $name, string $value): string { return "{$name}=" . ('' === $value ? '' : self::quote($value)); }
 
     /**
      * Réécrit le fichier des réglages en entier (les commentaires ajoutés à la main sont perdus).

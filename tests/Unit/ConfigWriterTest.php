@@ -57,6 +57,17 @@ final class ConfigWriterTest extends TestCase
         );
     }
 
+    public function testAnEmptyValueIsWrittenWithoutQuotes(): void
+    {
+        file_put_contents($this->project . '/.env.local', "MERGIT_RELAY_DIR='C:/git/relais'\n");
+
+        (new ConfigWriter())->writeEnv($this->project, ['MERGIT_RELAY_DIR' => '', 'MERGIT_TARGET_DIR' => '']);
+
+        self::assertSame("MERGIT_RELAY_DIR=\nMERGIT_TARGET_DIR=\n", $this->env());
+        self::assertSame('MERGIT_TARGET_DIR=', ConfigWriter::envLine('MERGIT_TARGET_DIR', ''));
+        self::assertSame("MERGIT_TARGET_DIR='C:/inetpub/appli'", ConfigWriter::envLine('MERGIT_TARGET_DIR', 'C:\\inetpub\\appli'));
+    }
+
     public function testTheSettingsFileHasACommentPerKey(): void
     {
         $settings = new MergitSettings(500 * 1024 ** 2, ['var/cache', "l'archive"], 3, ['doctrine:migrations:migrate']);
