@@ -69,7 +69,7 @@ final class GitInitCommand extends AbstractGitCommand
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         $this->initIo($input, $output);
-        $this->git->useOutput($output);
+        $this->useGit($this->git, $output);
         $this->io->title('Configuration de prod-mergit');
         $project = $this->context->projectDir();
 

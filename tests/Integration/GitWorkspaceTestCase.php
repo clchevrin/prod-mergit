@@ -142,6 +142,26 @@ abstract class GitWorkspaceTestCase extends TestCase
     }
 
     /**
+     * Fait croire à git que tous les dépôts ont été créés par un autre compte, sauf ceux-ci.
+     *
+     * La configuration git du compte est remplacée par un fichier du dossier de test : les accords donnés n'en sortent pas.
+     */
+    protected function workFromAnotherAccount(string ...$ours): void
+    {
+        $lines = array_map(static fn (string $dir): string => "\tdirectory = " . str_replace('\\', '/', (string) realpath($dir)) . "\n", $ours);
+        $this->setEnvironmentVariable('GIT_TEST_ASSUME_DIFFERENT_OWNER', '1');
+        $this->setEnvironmentVariable('GIT_CONFIG_GLOBAL', $this->writeFile($this->workspace, 'gitconfig', "[safe]\n" . implode('', $lines)));
+    }
+
+    /** @return list<string> Dossiers que ce compte autorise git à ouvrir, après {@see self::workFromAnotherAccount()}. */
+    protected function allowedFolders(): array
+    {
+        $list = $this->git(['config', '--file', $this->workspace . '/gitconfig', '--get-all', 'safe.directory'], $this->workspace)->getOutput();
+
+        return array_values(array_filter(explode("\n", str_replace("\r", '', $list))));
+    }
+
+    /**
      * Exécute une commande git et échoue le test si elle ne réussit pas.
      *
      * @param list<string> $args

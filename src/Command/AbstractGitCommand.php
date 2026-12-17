@@ -77,12 +77,12 @@ abstract class AbstractGitCommand extends Command
     public function run(InputInterface $input, OutputInterface $output): int
     {
         if (null === $this->journal) {
-            return parent::run($input, $output);
+            return $this->runAndReport($input, $output);
         }
 
         $this->journal->start((string) $this->getName(), $this->journalContext($input));
         try {
-            $status = parent::run($input, $output);
+            $status = $this->runAndReport($input, $output);
         } catch (\Throwable $e) {
             $this->journal->exception($e);
             $this->endJournal($this->journal, $output, Command::FAILURE);
@@ -94,8 +94,38 @@ abstract class AbstractGitCommand extends Command
         return $status;
     }
 
+    /** Lance la commande ; l'arrêt qu'elle n'a pas affiché elle-même l'est ici, git pouvant refuser un dossier dès ses premiers contrôles. */
+    private function runAndReport(InputInterface $input, OutputInterface $output): int
+    {
+        try {
+            return parent::run($input, $output);
+        } catch (\Throwable $e) {
+            if (!$e instanceof DeploymentException) {
+                throw $e;
+            }
+            $this->io->error($e->getMessage());
+
+            return Command::FAILURE;
+        }
+    }
+
     /** Crée le style de sortie de l'exécution courante ({@see self::$io}). */
     protected function initIo(InputInterface $input, OutputInterface $output): void { $this->io = new MergitStyle($input, $output, $this->journal); }
+
+    /**
+     * Branche git sur la commande en cours : sa verbosité, et la question à poser si un dossier appartient à un autre compte.
+     *
+     * mergit:check n'en a pas l'usage : il ne modifie rien, pas même la configuration git, et se contente de signaler le dossier.
+     */
+    protected function useGit(GitRunner $git, OutputInterface $output): void
+    {
+        $git->useOutput($output);
+        $git->askBeforeAllowing(function (string $explanation): bool {
+            $this->io->warning("{$explanation}\n\nRien n'est abîmé, c'est une sécurité de git. Si vous êtes d'accord, mergit le note dans la configuration git de votre compte, pour ce seul dossier.");
+
+            return $this->io->confirm('Autoriser git à travailler dans ce dossier avec votre compte ?');
+        });
+    }
 
     /** Note dans le journal un détail qui n'a pas sa place à l'écran. Git, la console de la prod, l'affichage et les réponses y sont déjà. */
     protected function log(string $message): void { $this->journal?->log('info', $message); }

@@ -14,7 +14,9 @@ declare(strict_types=1);
 
 namespace Clchevrin\ProdMergit\Tests\Integration;
 
+use Clchevrin\ProdMergit\Command\GitAuditCommand;
 use Clchevrin\ProdMergit\Command\GitCheckCommand;
+use Clchevrin\ProdMergit\Command\GitLogCommand;
 use Clchevrin\ProdMergit\Command\GitMergeCommand;
 use Clchevrin\ProdMergit\Command\GitRollbackCommand;
 use Clchevrin\ProdMergit\ProdMergitBundle;
@@ -164,6 +166,79 @@ final class BrokenEnvironmentTest extends GitWorkspaceTestCase
         self::assertStringContainsString($advice, self::oneLine($merge));
         self::assertSame(self::lines([1 => 'ligne 1 v2']), $this->inProd('src/App.php'), 'Rien n’est appliqué.');
         self::assertSame(Command::FAILURE, $this->launch(GitCheckCommand::class)->getStatusCode(), 'mergit:check le dit aussi, avant la livraison.');
+    }
+
+    public function testTheFoldersOfAnotherAccountAreAllowedWhenAskedAndOnlyOnce(): void
+    {
+        // Un collègue a installé la prod et le relais avec son compte ; cette livraison part d'un autre.
+        $this->nextVersion();
+        $this->workFromAnotherAccount($this->source);
+
+        $check = $this->launch(GitCheckCommand::class);
+        self::assertSame(2, substr_count(self::oneLine($check), "✗ Git refuse de travailler dans ce dossier, parce qu'il appartient à un autre compte"), $check->getDisplay());
+        self::assertStringNotContainsString('Autoriser git', $check->getDisplay(), 'mergit:check ne modifie rien : il ne demande rien.');
+
+        $refused = $this->launch(GitMergeCommand::class, ['n']);
+        self::assertSame(Command::FAILURE, $refused->getStatusCode());
+        self::assertSame([$this->source], $this->allowedFolders());
+        self::assertSame(self::lines([1 => 'ligne 1 v2']), $this->inProd('src/App.php'), 'Rien n’est appliqué.');
+
+        $accepted = $this->launch(GitMergeCommand::class, ['o', 'o', ...self::YES]);
+        self::assertSame(Command::SUCCESS, $accepted->getStatusCode(), $accepted->getDisplay());
+        self::assertSame(2, substr_count($accepted->getDisplay(), 'Autoriser git'), 'Une question par dossier.');
+        self::assertSame([$this->source, $this->prod, $this->relay], $this->allowedFolders());
+        $this->assertTheServerIsRespected();
+
+        self::assertStringNotContainsString('Autoriser git', $this->launch(GitLogCommand::class)->getDisplay());
+    }
+
+    /** @return iterable<string, array{class-string<Command>}> */
+    public static function launchedFromTheProd(): iterable
+    {
+        yield 'mergit:log'      => [GitLogCommand::class];
+        yield 'mergit:audit'    => [GitAuditCommand::class];
+        yield 'mergit:rollback' => [GitRollbackCommand::class];
+    }
+
+    /** @param class-string<Command> $class */
+    #[DataProvider('launchedFromTheProd')]
+    public function testFromTheProdOfAnotherAccountTheCommandAsksFirst(string $class): void
+    {
+        $this->setEnvironmentVariable('MERGIT_TARGET_DIR', null);
+        $this->workFromAnotherAccount();
+
+        $refused = $this->launch($class, ['n'], $this->prod);
+
+        self::assertSame(Command::FAILURE, $refused->getStatusCode(), $refused->getDisplay());
+        self::assertSame(1, substr_count($refused->getDisplay(), 'Autoriser git'));
+        self::assertStringContainsString("Git n'est pas autorisé à travailler dans ce dossier", self::oneLine($refused));
+    }
+
+    /** @return iterable<string, array{list<string>, string}> Ce qui est supprimé ou vidé, et le dossier qui reste alors sans dépôt. */
+    public static function withoutRepository(): iterable
+    {
+        yield 'prod vide'                      => [['=site/prod'], 'site/prod'];
+        yield 'site en place, sans historique' => [['site/prod/.git', 'site/prod/.mergit'], 'site/prod'];
+        yield 'relais vide'                    => [['=relais'], 'relais'];
+    }
+
+    /** @param list<string> $broken */
+    #[DataProvider('withoutRepository')]
+    public function testNothingIsLeftInAFolderOfAnotherAccountWhenItIsRefused(array $broken, string $folder): void
+    {
+        $this->break($broken);
+        $this->nextVersion();
+        $folder = "{$this->workspace}/{$folder}";
+        $this->workFromAnotherAccount(...array_diff([$this->source, $this->relay, $this->prod], [$folder]));
+        $before = scandir($folder);
+
+        $refused = $this->launch(GitMergeCommand::class, ['n']);
+        self::assertSame(Command::FAILURE, $refused->getStatusCode(), $refused->getDisplay());
+        self::assertSame($before, scandir($folder));
+
+        $accepted = $this->launch(GitMergeCommand::class, self::YES);
+        self::assertSame(Command::SUCCESS, $accepted->getStatusCode(), $accepted->getDisplay());
+        self::assertSame(1, substr_count($accepted->getDisplay(), 'Autoriser git'));
     }
 
     public function testAnEmptyGitFolderNeverReachesTheRepositoryAround(): void
@@ -345,16 +420,17 @@ final class BrokenEnvironmentTest extends GitWorkspaceTestCase
      *
      * @param class-string<Command> $class
      * @param list<string> $inputs
+     * @param string|null $from Dossier d'où elle est lancée ; null = le dossier décompressé.
      */
-    private function launch(string $class, array $inputs = []): CommandTester
+    private function launch(string $class, array $inputs = [], ?string $from = null): CommandTester
     {
         $extension = (new ProdMergitBundle())->getContainerExtension();
         self::assertNotNull($extension);
         $container = new ContainerBuilder();
         $container->setParameter('kernel.environment', 'test');
         $container->setParameter('kernel.build_dir', $this->workspace);
-        $container->setParameter('kernel.project_dir', $this->source);
-        $container->setParameter('kernel.logs_dir', $this->source . '/var/log');
+        $container->setParameter('kernel.project_dir', $from ?? $this->source);
+        $container->setParameter('kernel.logs_dir', ($from ?? $this->source) . '/var/log');
         $extension->load([], $container);
         $container->getDefinition($class)->setPublic(true);
         $container->compile();

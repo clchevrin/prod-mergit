@@ -108,15 +108,11 @@ final class GitCheckCommand extends AbstractGitCommand
         $target   = $this->context->targetDir();
         $this->checkEnvironment($fromProd, $toProd);
 
-        try {
-            if (!$fromProd) {
-                $this->checkSource();
-            }
-            if ($fromProd || $toProd) {
-                $this->checkProd($target, $fromProd ? null : $this->context->projectDir());
-            }
-        } catch (DeploymentException $e) {
-            $this->fail($e->getMessage());
+        if (!$fromProd) {
+            $this->attempt(fn () => $this->checkSource());
+        }
+        if ($fromProd || $toProd) {
+            $this->attempt(fn () => $this->checkProd($target, $fromProd ? null : $this->context->projectDir()));
         }
 
         if ([] !== $this->problems) {
@@ -130,6 +126,20 @@ final class GitCheckCommand extends AbstractGitCommand
         $this->io->success('Rien ne bloque le déploiement.');
 
         return Command::SUCCESS;
+    }
+
+    /**
+     * Lance une série de contrôles ; ce qui l'arrête devient un point bloquant, et la série suivante a lieu quand même.
+     *
+     * @param \Closure(): void $checks
+     */
+    private function attempt(\Closure $checks): void
+    {
+        try {
+            $checks();
+        } catch (DeploymentException $e) {
+            $this->fail($e->getMessage());
+        }
     }
 
     /**

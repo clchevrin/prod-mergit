@@ -63,6 +63,10 @@ final class MergeSimulator
     public function simulate(string $prodDir, string $remote, string $relayDir, string $delivery): Simulation
     {
         if (self::isEmpty($prodDir)) {
+            if (is_dir($prodDir)) {
+                $this->git->tryFolder($prodDir);
+            }
+
             // Nouvelle prod : rien à fusionner, elle sera créée par clone et tout le contenu de la livraison y arrivera.
             $files = $this->git->mustRun(['ls-tree', '-r', '-z', '--name-only', $delivery], $relayDir, 'Lecture de la livraison impossible.');
 

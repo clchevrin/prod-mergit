@@ -23,6 +23,7 @@ use Clchevrin\ProdMergit\Service\ProdConsole;
 use Clchevrin\ProdMergit\Service\ProdMerger;
 use Clchevrin\ProdMergit\Service\ProdRollback;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\RequiresOperatingSystemFamily;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Tester\CommandTester;
 
@@ -147,6 +148,31 @@ final class GitRollbackCommandTest extends GitWorkspaceTestCase
         self::assertStringContainsString('gardé dans sa version actuelle', $kept->getDisplay());
         self::assertSame("<?php // v2\n", file_get_contents($this->prod . '/vendor/autoload.php'));
         self::assertStringContainsString('[OK] Prod ramenée', $kept->getDisplay(), 'vendor/ pas à jour est un choix, pas une erreur.');
+    }
+
+    #[RequiresOperatingSystemFamily('Windows')]
+    public function testAVendorHeldOpenByTheSiteStopsTheRollbackBeforeTheCodeMoves(): void
+    {
+        $this->installVendor('v1');
+        $deployment = $this->deploy();
+        $this->installVendor('v2');
+
+        // Windows ne déplace pas un dossier dont un fichier est ouvert : c'est ce que fait le pool IIS du site.
+        $open = fopen($this->prod . '/vendor/autoload.php', 'r');
+        self::assertIsResource($open);
+        $blocked = $this->rollback([], ['o']);
+        fclose($open);
+
+        self::assertSame(Command::FAILURE, $blocked->getStatusCode(), $blocked->getDisplay());
+        self::assertStringContainsString('relancez « mergit:rollback »', (string) preg_replace('/\s+/', ' ', $blocked->getDisplay()));
+        self::assertSame($deployment, $this->head(), 'Le code n’a pas bougé.');
+
+        // Relancée une fois le fichier libéré, la commande annule ce déploiement-là, pas celui d'avant.
+        $done = $this->rollback([], ['o']);
+
+        self::assertSame(Command::SUCCESS, $done->getStatusCode(), $done->getDisplay());
+        self::assertSame($this->base, $this->head());
+        self::assertSame("<?php // v1\n", file_get_contents($this->prod . '/vendor/autoload.php'));
     }
 
     public function testAnAcceptedCommandThatFailsReplacesTheOkAndItsDetailGoesToTheJournal(): void

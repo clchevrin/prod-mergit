@@ -91,6 +91,17 @@ final class ProdMergerTest extends GitWorkspaceTestCase
         self::assertTrue($this->merger()->isProd($this->prod));
     }
 
+    public function testAProdOfAnotherAccountIsNotTakenForAnyFolder(): void
+    {
+        $this->initRepository($this->prod);
+        $this->markAsProd($this->prod);
+        $this->workFromAnotherAccount();
+
+        $this->expectException(DeploymentException::class);
+        $this->expectExceptionMessage('appartient à un autre compte');
+        $this->merger()->isProd($this->prod);
+    }
+
     public function testInstallAlsoFillsAnEmptyFolder(): void
     {
         $this->deliver();

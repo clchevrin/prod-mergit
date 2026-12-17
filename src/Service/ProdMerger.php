@@ -94,12 +94,18 @@ final class ProdMerger
     }
 
     /**
+     * « rev-parse » passe avant « config » : sur un dépôt que git refuse (dossier d'un autre compte), « config » se tait, et la prod
+     * passerait pour un dossier quelconque.
+     *
      * @return bool True si le dossier est une prod déployée par mergit. Sans MERGIT_TARGET_DIR, c'est ce qui
      *              distingue « lancé depuis la prod » d'un poste de dév ou d'un dossier décompressé non configuré.
+     *
+     * @throws DeploymentException
      */
     public function isProd(string $dir): bool
     {
-        return file_exists("{$dir}/.git") && 'true' === trim($this->git->run(['config', '--local', '--type=bool', '--get', self::PROD_MARK], $dir)->getOutput());
+        return file_exists("{$dir}/.git") && $this->git->run(['rev-parse', '--git-dir'], $dir)->isSuccessful()
+            && 'true' === trim($this->git->run(['config', '--local', '--type=bool', '--get', self::PROD_MARK], $dir)->getOutput());
     }
 
     /**

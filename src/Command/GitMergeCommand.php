@@ -123,7 +123,7 @@ final class GitMergeCommand extends AbstractGitCommand
         $this->initIo($input, $output);
         $dryRun = true === $input->getOption('dry-run');
         $abort  = true === $input->getOption('abort');
-        $this->runner->useOutput($output);
+        $this->useGit($this->runner, $output);
         $this->io->title($abort ? 'Abandon de la fusion en cours' : 'Livraison vers la prod' . ($dryRun ? ' — simulation' : ''));
 
         try {

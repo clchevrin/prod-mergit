@@ -21,6 +21,7 @@ use Clchevrin\ProdMergit\Exception\DeploymentException;
 use Clchevrin\ProdMergit\Exception\GitUnavailableException;
 use Symfony\Component\Console\Formatter\OutputFormatter;
 use Symfony\Component\Console\Output\OutputInterface;
+use Symfony\Component\Filesystem\Filesystem;
 use Symfony\Component\Process\Process;
 
 /**
@@ -45,8 +46,23 @@ final class GitRunner
      */
     private const JOURNALED_CONFIG = '^(core\.(autocrlf|eol|safecrlf|filemode|ignorecase|longpaths|quotepath|fsmonitor)|safe\.directory|user\.(name|email)|commit\.gpgsign|merge\..*|remote\..*\.url|mergit\..*)$';
 
+    /**
+     * Fin du message de git quand il refuse un dossier d'un autre compte. Elle est la même dans toutes les langues, et porte le
+     * dossier tel que git veut le lire ensuite : « git config --global --add safe.directory C:/var/www/prod ».
+     */
+    private const REFUSAL = '/^\s*git config --global --add safe\.directory (?<dir>.+?)\s*$/m';
+
+    /** Identifiant Windows du groupe Administrateurs : le propriétaire de ce qui est créé depuis un terminal administrateur. */
+    private const ADMINISTRATORS = 'S-1-5-32-544';
+
     /** Sortie console de la commande en cours ; null = aucun affichage. */
     private ?OutputInterface $output = null;
+
+    /** @var (\Closure(string): bool)|null Question posée quand git refuse un dossier d'un autre compte ; null = la commande s'arrête. */
+    private ?\Closure $question = null;
+
+    /** @var array<string, true> Dossiers que git vient d'être autorisé à ouvrir. */
+    private array $allowed = [];
 
     /** @var array<string, true> Dossiers où git a été lancé depuis l'ouverture du journal. */
     private array $visited = [];
@@ -61,15 +77,44 @@ final class GitRunner
     public function useOutput(OutputInterface $output): void { $this->output = $output; }
 
     /**
+     * Branche la question posée quand git refuse un dossier parce qu'il appartient à un autre compte.
+     *
+     * @param \Closure(string): bool $question Reçoit l'explication à afficher ; renvoie true pour autoriser git dans ce dossier.
+     */
+    public function askBeforeAllowing(\Closure $question): void { $this->question = $question; }
+
+    /**
      * Exécute git et renvoie le processus terminé, sans lever d'exception en cas d'échec.
+     *
+     * Seule exception : git refuse le dossier parce qu'il appartient à un autre compte, et l'accord n'est pas donné ({@see self::allow()}).
      *
      * @param list<string> $args Arguments transmis à git (sans le mot « git »).
      * @param string $cwd Dossier de travail : B, le relais ou la prod selon l'étape.
      * @param array<string, string> $env Variables ajoutées à l'environnement hérité (ex. GIT_INDEX_FILE).
      *
      * @return Process Processus exécuté : interroger isSuccessful(), getOutput()…
+     *
+     * @throws DeploymentException
      */
     public function run(array $args, string $cwd, array $env = []): Process
+    {
+        $process = $this->launch($args, $cwd, $env);
+        if (null === self::refusedFolder($process)) {
+            return $process;
+        }
+        $this->allow($process);
+        unset($this->visited[$cwd]);
+
+        return $this->run($args, $cwd, $env);
+    }
+
+    /**
+     * Lance git une fois : affichage selon la verbosité, et journal.
+     *
+     * @param list<string> $args
+     * @param array<string, string> $env
+     */
+    private function launch(array $args, string $cwd, array $env = []): Process
     {
         $output = $this->output;
         $process = new Process([$this->binary, ...$args], $cwd, $env + self::boundary($cwd));
@@ -96,6 +141,93 @@ final class GitRunner
         }
 
         return $process;
+    }
+
+    /** @return string|null Dossier que git vient de refuser parce qu'il appartient à un autre compte ; null si ce n'est pas le cas. */
+    private static function refusedFolder(Process $process): ?string
+    {
+        if ($process->isSuccessful() || 1 !== preg_match(self::REFUSAL, $process->getErrorOutput(), $refusal)) {
+            return null;
+        }
+        $dir = $refusal['dir'];
+
+        // Git l'écrit comme dans un terminal : entre apostrophes s'il contient une espace.
+        return str_starts_with($dir, "'") ? str_replace(["'\\''", "'\\!'"], ["'", '!'], substr($dir, 1, -1)) : $dir;
+    }
+
+    /**
+     * Fait autoriser un dossier que git refuse parce qu'il appartient à un autre compte, et l'enregistre pour les fois suivantes.
+     *
+     * Cas concret : un collègue a installé la prod avec son compte Windows, et la livraison suivante part d'un autre compte. Le dépôt
+     * est sain, mais git échoue partout avec « detected dubious ownership ».
+     *
+     * @param Process $process Commande que git vient de refuser.
+     *
+     * @throws DeploymentException L'accord n'est pas donné, ou la commande en cours ne le demande pas.
+     */
+    private function allow(Process $process): void
+    {
+        $dir = (string) self::refusedFolder($process);
+        if (isset($this->allowed[$dir])) {
+            throw DeploymentException::gitFailed("Git refuse toujours de travailler dans ce dossier :\n  {$dir}", $process);
+        }
+
+        $explanation = self::explainRefusal($dir, $process->getErrorOutput());
+        if (null === $this->question) {
+            throw new DeploymentException("{$explanation}\n\n« mergit:merge » proposera de l'autoriser.");
+        }
+        if (!($this->question)($explanation)) {
+            throw new DeploymentException(
+                "Git n'est pas autorisé à travailler dans ce dossier, qui appartient à un autre compte :\n  {$dir}\n\n"
+                . 'Pour continuer, répondez oui à la question de mergit, ou utilisez le compte propriétaire du dossier.',
+            );
+        }
+
+        $this->allowed[$dir] = true;
+        $this->mustRun(['config', '--global', '--add', 'safe.directory', $dir], getcwd() ?: sys_get_temp_dir(), "Cet accord n'a pas pu être noté dans la configuration git de votre compte.");
+    }
+
+    /** @return string Pourquoi git refuse ce dossier, avec les deux comptes quand git les nomme (sous Windows, à partir de git 2.44). */
+    public static function explainRefusal(string $dir, string $message): string
+    {
+        $text = "Git refuse de travailler dans ce dossier, parce qu'il appartient à un autre compte :\n  {$dir}";
+        if (1 !== preg_match('/ is owned by:\s*(?<owner>.+?)\s*but the current user is:\s*(?<user>.+)/', $message, $match)) {
+            return $text;
+        }
+        if (str_contains($match['owner'], self::ADMINISTRATORS)) {
+            return "{$text}\n\nIl a été créé depuis un terminal administrateur : relancer mergit depuis un tel terminal suffit aussi.";
+        }
+
+        // « SERVEUR/alice (S-1-5-21-…) » ; avant git 2.44, seulement « 'S-1-5-21-…' », qui ne dirait rien à personne.
+        $name = static fn (string $account): string => str_replace('/', '\\', trim((string) preg_replace('/\(?S-1-[\d-]+\)?/', '', $account), " '\r"));
+
+        return '' === $name($match['owner']) ? $text : "{$text}\n\nPropriétaire : {$name($match['owner'])}. Votre compte : {$name($match['user'])}.";
+    }
+
+    /**
+     * Vérifie que git acceptera de travailler dans un dossier qui n'a pas encore de dépôt, avant d'y laisser quoi que ce soit.
+     *
+     * Git ne se prononce que sur un dépôt : un dépôt vide y est créé, interrogé, puis retiré avant toute question. Cas concret : un
+     * administrateur a créé le dossier vide de la future prod ; git y clonerait la livraison sans rien dire, puis refuserait d'y travailler.
+     *
+     * @throws DeploymentException
+     */
+    public function tryFolder(string $dir): void
+    {
+        // Un dépôt en place porte peut-être tout l'historique : il n'est jamais retiré, et git se prononcera dessus à la première commande.
+        if (file_exists("{$dir}/.git")) {
+            return;
+        }
+
+        $this->mustRun(['init', '--quiet', '--template=', '--initial-branch=main', $dir], getcwd() ?: sys_get_temp_dir(), "Création d'un dépôt git impossible : {$dir}");
+        $answer = $this->launch(['rev-parse', '--git-dir'], $dir);
+        (new Filesystem())->remove("{$dir}/.git");
+        $this->journal?->log('info', "Dépôt d'essai retiré : {$dir}/.git");
+
+        if (null !== self::refusedFolder($answer)) {
+            $this->allow($answer);
+            $this->tryFolder($dir);
+        }
     }
 
     /** Lance git et attend sa fin. Sous Windows, Process::run() ne regarde que toutes les 200 ms, pour des commandes qui en durent souvent 50. */
@@ -200,6 +332,9 @@ final class GitRunner
      */
     public function initRepository(string $dir, bool $bare = false): void
     {
+        if (is_dir($dir)) {
+            $this->tryFolder($dir);
+        }
         $args = ['init', '--quiet', '--initial-branch=main', ...($bare ? ['--bare'] : []), $dir];
 
         $this->mustRun($args, getcwd() ?: sys_get_temp_dir(), "Création du dépôt git impossible : {$dir}");

@@ -125,11 +125,13 @@ final class DependencyStore
      * rollback ne le retrouverait pas. Avec « dependencies.keep », les archives trop anciennes sont
      * ensuite supprimées.
      *
+     * @param string $retry Ce qu'il faut relancer si un fichier ouvert par le site bloque la mise en place.
+     *
      * @return list<string> Archives supprimées par « dependencies.keep ».
      *
      * @throws DeploymentException
      */
-    public function install(string $prodDir, DependencyPlan $plan): array
+    public function install(string $prodDir, DependencyPlan $plan, string $retry = '« mergit:merge » depuis le dossier décompressé'): array
     {
         $dependency = $plan->dependency;
         $dir        = $dependency->value;
@@ -157,7 +159,7 @@ final class DependencyStore
 
             throw new DeploymentException(
                 "{$dir}/ n'a pas pu être déplacé : un de ses fichiers est sans doute ouvert par le site.\n"
-                . 'Arrêtez le pool IIS de l’application, puis relancez.',
+                . "Arrêtez le pool IIS de l'application, puis relancez {$retry}.",
             );
         }
         $this->filesystem->mkdir(\dirname($target));

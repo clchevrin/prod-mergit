@@ -45,9 +45,11 @@ use Symfony\Component\Console\Output\OutputInterface;
  *   2. Dépendances : chaque dossier doit revenir à la version qu'attend le code visé. Si une archive
  *      manque (supprimée à la main), choix : annuler le rollback, ou ramener le code en gardant les
  *      dépendances actuelles. Par défaut, et en mode non interactif (-n) : annuler.
- *   3. Confirmation. Les fichiers suivis modifiés sur le serveur sont d'abord commités (« Delta prod ») ;
- *      un tag garde l'état quitté, puis « reset --hard » ramène la prod à l'état visé.
- *   4. Dépendances restaurées depuis leurs archives, puis cache:clear et asset-map:compile proposés.
+ *   3. Confirmation. Les fichiers suivis modifiés sur le serveur sont d'abord commités (« Delta prod »).
+ *   4. Dépendances restaurées depuis leurs archives. Elles passent avant le code : si le site garde un fichier
+ *      de vendor/ ouvert, la commande s'arrête sans avoir touché au code, et il suffit de la relancer.
+ *   5. Un tag garde l'état quitté, puis « reset --hard » ramène la prod à l'état visé ; cache:clear et
+ *      asset-map:compile sont ensuite proposés.
  *
  * Les fichiers non suivis ou ignorés (uploads, var/) ne sont pas touchés.
  */
@@ -98,7 +100,7 @@ final class GitRollbackCommand extends AbstractGitCommand
     {
         $this->initIo($input, $output);
         $undo = true === $input->getOption('annuler');
-        $this->runner->useOutput($output);
+        $this->useGit($this->runner, $output);
         $this->io->title($undo ? 'Annulation du dernier rollback' : "Retour à l'état d'avant le dernier déploiement");
 
         try {
@@ -186,7 +188,7 @@ final class GitRollbackCommand extends AbstractGitCommand
     }
 
     /**
-     * Étapes communes : ce qui sera retiré, dépendances, confirmation, retour, puis dépendances, cache et assets.
+     * Étapes communes : ce qui sera retiré, confirmation, dépendances, retour du code, puis cache et assets.
      *
      * @param string $tagPrefix Tag posé sur l'état quitté.
      *
@@ -234,13 +236,13 @@ final class GitRollbackCommand extends AbstractGitCommand
             fn (): ?string => $this->merger->recordLocalChanges($prod, untracked: false),
             static fn (?string $sha): string => null === $sha ? 'aucune' : 'commitées (« Delta prod » ' . substr($sha, 0, 7) . ')',
         );
+        $this->restoreDependencies($prod, $target, $before, ProdRollback::TAG_PREFIX === $tagPrefix ? '« mergit:rollback »' : '« mergit:rollback --annuler »');
         $tag = $this->io->step(
             'Retour arrière:',
             fn (): string => $this->rollback->resetTo($prod, $target, $tagPrefix),
             static fn (string $tag): string => "tag « {$tag} » posé sur l'état quitté, prod ramenée à " . substr($target, 0, 7),
         );
 
-        $this->restoreDependencies($prod, $before);
         $failed = $this->offerAssetsAndCache($this->console, $prod, $before);
         $status = $this->conclude($this->console, $prod, "Prod ramenée à l'état visé. L'état quitté est gardé par le tag « {$tag} ».", $failed);
         $this->io->writeln(ProdRollback::TAG_PREFIX === $tagPrefix
@@ -271,15 +273,19 @@ final class GitRollbackCommand extends AbstractGitCommand
     }
 
     /**
-     * Remet chaque dossier de dépendances à la version qu'attend le code, depuis son archive.
+     * Remet chaque dossier de dépendances à la version qu'attend le code visé, depuis son archive.
+     *
+     * Cas concret : IIS garde un fichier de vendor/ ouvert. Le code ramené en premier, un rollback relancé annulait un déploiement
+     * de plus, la dernière fusion n'étant déjà plus la même.
      *
      * @param string $before Commit quitté : un fichier de lock identique des deux côtés ne demande rien.
+     * @param string $retry Commande à relancer si un fichier ouvert bloque la mise en place.
      *
      * @throws DeploymentException
      */
-    private function restoreDependencies(string $prod, string $before): void
+    private function restoreDependencies(string $prod, string $target, string $before, string $retry): void
     {
-        foreach ($this->dependencies->plan($prod, 'HEAD', null, $before) as $plan) {
+        foreach ($this->dependencies->plan($prod, $target, null, $before) as $plan) {
             $dir = $plan->dependency->value . '/';
 
             if (!self::needsRestore($plan)) {
@@ -293,8 +299,8 @@ final class GitRollbackCommand extends AbstractGitCommand
 
             $this->io->step(
                 "Restauration de {$dir}:",
-                function () use ($prod, $plan): bool {
-                    $this->dependencies->install($prod, $plan);
+                function () use ($prod, $plan, $retry): bool {
+                    $this->dependencies->install($prod, $plan, $retry);
 
                     return true;
                 },

@@ -225,6 +225,19 @@ Toutes respectent la verbosité (`-v` : commandes git exécutées ; `-vv` : leur
     Monolog ; `cache:clear` démarrait sur le cache de la version annulée, échouait, et le site restait
     en erreur 500. Une commande lancée depuis la prod garde le conteneur compilé dont elle se sert :
     Symfony y charge encore un service à la toute fin (erreur fatale sous Windows sans cela).
+29. **Rollback : les dépendances avant le code** (17/12). Cas concret : IIS garde un fichier de `vendor/`
+    ouvert, et Windows refuse alors de déplacer le dossier. Le code étant déjà revenu en arrière, la
+    commande relancée comme demandé annulait un déploiement de plus. Désormais elle s'arrête avant de
+    toucher au code. Le message nomme la commande à relancer ; après un audit, c'est `mergit:merge`,
+    seule à proposer de nouveau la copie (`DependencyStore::install(…, $retry)`).
+30. **Dossier d'un autre compte** (17/12) : git refuse un dépôt créé par un autre compte Windows
+    (« detected dubious ownership »). `GitRunner::run()` reconnaît ce refus, nomme les deux comptes quand
+    git les donne (2.44), demande l'accord, puis le note avec `git config --global --add safe.directory`.
+    La question est branchée par `AbstractGitCommand::useGit()` ; `check` ne la pose pas, il n'écrit rien.
+    `git init` et `git clone` acceptent un tel dossier sans rien dire, et le refus viendrait trop tard :
+    un dossier sans dépôt est d'abord essayé avec un dépôt vide, aussitôt retiré (`tryFolder()`).
+    En test, `GitWorkspaceTestCase::workFromAnotherAccount()` simule l'autre compte et remplace la
+    configuration git du poste, qui n'est jamais modifiée.
 
 ## Déroulé cible de `mergit:merge` (lancé depuis B)
 
@@ -275,7 +288,8 @@ complète se fait avec `--dry-run`, avant la fusion.
       `GitRunner`, `MergitContext`, `ConflictInspector` + tests.
       Acquis pour la suite :
       - services dans `src/Service/`, modèles dans `src/Model/`, exception `GitUnavailableException` ;
-      - chaque commande commence par `$git->useOutput($output)` puis `$git->ensureSupported()`
+      - chaque commande commence par `$this->useGit($git, $output)` (`$git->useOutput($output)` dans
+        `pack` et `check`, point 30) puis `$git->ensureSupported()`
         (attraper `GitUnavailableException` → afficher le message, `FAILURE`) ;
       - `MergitContext::targetIsProject()` sert au contrôle « B différent de la prod » ; sans
         `MERGIT_TARGET_DIR`, la cible est `%kernel.project_dir%` ;
@@ -378,7 +392,7 @@ complète se fait avec `--dry-run`, avant la fusion.
 - La suite de tests dure une vingtaine de minutes sous Windows : regrouper certains scénarios
   d'intégration, ou séparer une suite rapide (`--group`) pour itérer.
 - Commande lancée depuis la prod qui remplace `vendor/` (audit, rollback) : atténué au lot 6
-  (vendor/ en dernier, la suite en processus séparés) ; reste possible une erreur PHP à la
-  fermeture si une classe est chargée depuis le nouveau vendor/.
+  (la suite en processus séparés ; vendor/ en dernier, sauf au rollback, point 29) ; reste
+  possible une erreur PHP à la fermeture si une classe est chargée depuis le nouveau vendor/.
 - `post_deploy` : arguments séparés par des espaces, sans guillemets ; une forme liste
   (`[doctrine:migrations:migrate, --allow-no-migration]`) si un argument en contient.

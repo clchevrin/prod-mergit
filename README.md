@@ -299,8 +299,8 @@ Passe tout en revue **sans rien écrire** d'autre que son journal (ni fetch, ni 
 - les dépendances (à jour, copie à venir, version introuvable), les archives, `bin/console`.
 
 Elle sort en échec s'il reste un point **bloquant** (relais invalide, archive périmée, fusion en
-attente…), ce qui la rend utilisable dans un script ; les points d'attention n'empêchent pas de
-déployer.
+attente, dossier d'un autre compte…), ce qui la rend utilisable dans un script ; les points
+d'attention n'empêchent pas de déployer.
 
 Lancée sur le poste de dév, elle contrôle le projet (`.gitignore`, exclusions de `pack`) et
 signale en bloquant les deux chemins du serveur absents : c'est attendu, ils se renseignent dans
@@ -457,14 +457,16 @@ php bin/console mergit:rollback
 php bin/console mergit:rollback --annuler
 ```
 
-1. L'état visé est le premier parent de la dernière fusion ; ce qui sera quitté est listé.
-2. Après confirmation, les fichiers suivis modifiés sur le serveur sont commités (`Delta prod`),
-   un tag `avant-rollback-AAAAMMJJ-HHMMSS` garde l'état quitté, puis `reset --hard`. Les fichiers
+1. L'état visé est le premier parent de la dernière fusion ; ce qui sera quitté est listé. Si
+   l'archive d'une dépendance a été supprimée à la main : choix entre **annuler le rollback** (par
+   défaut, et en `-n`) et **ramener le code en gardant les dépendances actuelles**.
+2. Après confirmation, les fichiers suivis modifiés sur le serveur sont commités (`Delta prod`).
+3. Les dépendances reviennent à la version qu'attend le code visé, depuis leurs archives. Elles
+   passent avant le code : si le site garde un fichier de `vendor/` ouvert, la commande s'arrête
+   sans avoir touché au code. Arrêtez le pool IIS de l'application, puis relancez-la.
+4. Un tag `avant-rollback-AAAAMMJJ-HHMMSS` garde l'état quitté, puis `reset --hard`. Les fichiers
    non suivis ou ignorés (documents déposés, `var/`) ne sont pas touchés.
-3. Les dépendances reviennent à la version qu'attend le code visé, depuis leurs archives. Si une
-   archive a été supprimée à la main : choix entre **annuler le rollback** (par défaut, et en
-   `-n`) et **ramener le code en gardant les dépendances actuelles**.
-4. `cache:clear` et `asset-map:compile` sont proposés. Les commandes `post_deploy` ne le sont
+5. `cache:clear` et `asset-map:compile` sont proposés. Les commandes `post_deploy` ne le sont
    pas : **un rollback ramène le code, pas la base de données**. Après une migration Doctrine, le
    schéma reste dans son nouvel état ; c'est à vous de décider s'il faut la défaire
    (`doctrine:migrations:migrate prev`), avant le rollback, tant que le code qui la connaît est
@@ -523,6 +525,26 @@ le rapport avec attention.
 Deux `mergit:merge` lancés au même moment sur le même relais ne se marchent pas dessus : le
 second à poser sa livraison est refusé (« relancez »), et une simulation dont la référence a été
 remplacée entre-temps le détecte.
+
+### Un dossier créé par un autre compte Windows
+
+Par sécurité, git refuse de travailler dans un dossier qui appartient à un autre compte. Cas
+concret : un collègue a installé la prod avec son compte, ou depuis un terminal administrateur, et
+vous livrez la suite avec le vôtre. La commande donne la raison, puis demande :
+
+```
+Git refuse de travailler dans ce dossier, parce qu'il appartient à un autre compte :
+  C:/var/www
+…
+Autoriser git à travailler dans ce dossier avec votre compte ? [o/N]
+```
+
+- **Oui** : mergit le note dans la configuration git de votre compte (`safe.directory`), pour ce seul
+  dossier, et continue. La question ne revient plus.
+- **Non** (et en `-n`) : la commande s'arrête, la prod n'a pas bougé.
+
+La prod, le relais et le dossier décompressé ont chacun leur question, s'ils sont concernés.
+`mergit:check` ne demande rien : il signale le dossier comme point bloquant.
 
 ## Ce que mergit écrit en production
 

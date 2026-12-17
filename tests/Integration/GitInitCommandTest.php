@@ -83,6 +83,20 @@ final class GitInitCommandTest extends GitWorkspaceTestCase
         self::assertFileDoesNotExist($this->project . '/.env.local', 'Écriture refusée : rien n’est écrit.');
     }
 
+    public function testTheRelayOfAnotherAccountIsStillARelay(): void
+    {
+        $this->git(['init', '--bare', $this->relay], $this->workspace);
+        $this->workFromAnotherAccount();
+
+        // Refusé, le relais est redemandé, comme toute réponse que mergit ne peut pas retenir.
+        $tester = $this->init([$this->relay, 'n', $this->relay, 'o', $this->prod, 'o', '', '', '', '', 'n']);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertSame(2, substr_count($tester->getDisplay(), 'Autoriser git'));
+        self::assertStringContainsString('relais existant', $tester->getDisplay());
+        self::assertStringContainsString($this->relay, (string) file_get_contents($this->project . '/.env.local'));
+    }
+
     public function testAQuestionMarkShowsTheHelpThenAsksAgain(): void
     {
         // « ? » à chacune des six questions, puis Entrée ; les confirmations refusent l'écriture.

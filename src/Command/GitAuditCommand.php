@@ -79,7 +79,7 @@ final class GitAuditCommand extends AbstractGitCommand
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         $this->initIo($input, $output);
-        $this->runner->useOutput($output);
+        $this->useGit($this->runner, $output);
         $this->io->title('Audit de la fusion en cours');
 
         try {

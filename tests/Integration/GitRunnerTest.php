@@ -18,11 +18,12 @@ use Clchevrin\ProdMergit\Exception\DeploymentException;
 use Clchevrin\ProdMergit\Exception\GitUnavailableException;
 use Clchevrin\ProdMergit\Service\GitRunner;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Symfony\Component\Console\Output\BufferedOutput;
 use Symfony\Component\Console\Output\OutputInterface;
 
 /**
- * Exécution de git : dossier de travail, environnement, verbosité, version minimale, dépôts et identité.
+ * Exécution de git : dossier de travail, environnement, verbosité, version minimale, dépôts, dossiers d'un autre compte et identité.
  */
 #[CoversClass(GitRunner::class)]
 #[CoversClass(GitUnavailableException::class)]
@@ -165,6 +166,109 @@ final class GitRunnerTest extends GitWorkspaceTestCase
 
         self::assertSame('demo', trim($this->git(['remote'], $dir)->getOutput()));
         self::assertSame($this->workspace . '/relais', trim($this->git(['remote', 'get-url', 'demo'], $dir)->getOutput()));
+    }
+
+    // -------------------------------------------------------------------------
+    //  Dossiers d'un autre compte
+    // -------------------------------------------------------------------------
+
+    public function testAFolderOfAnotherAccountIsAllowedOnceAndForAll(): void
+    {
+        // Espace et apostrophe : git écrit alors le dossier entre apostrophes dans la commande qu'il conseille.
+        $dir = $this->workspace . "/site d'essai";
+        $this->initRepository($dir);
+        $this->workFromAnotherAccount();
+        $asked  = [];
+        $runner = new GitRunner();
+        $runner->askBeforeAllowing(static function (string $explanation) use (&$asked): bool {
+            $asked[] = $explanation;
+
+            return true;
+        });
+
+        self::assertSame('.git', $runner->mustRun(['rev-parse', '--git-dir'], $dir, 'Dépôt refusé.'));
+        self::assertSame('.git', (new GitRunner())->mustRun(['rev-parse', '--git-dir'], $dir, 'La commande suivante n’a plus rien à demander.'));
+        self::assertCount(1, $asked);
+        self::assertSame([str_replace('\\', '/', (string) realpath($dir))], $this->allowedFolders());
+    }
+
+    public function testWithoutAgreementTheCommandStops(): void
+    {
+        $dir = $this->workspace . '/depot';
+        $this->initRepository($dir);
+        $this->workFromAnotherAccount();
+        $runner = new GitRunner();
+        $runner->askBeforeAllowing(static fn (): bool => false);
+
+        foreach ([[$runner, "n'est pas autorisé à travailler dans ce dossier"], [new GitRunner(), 'proposera de l\'autoriser']] as [$git, $message]) {
+            try {
+                $git->damage($dir);
+                self::fail('Un dossier refusé arrête la commande.');
+            } catch (DeploymentException $e) {
+                self::assertStringContainsString($message, $e->getMessage());
+            }
+        }
+        self::assertSame([], $this->allowedFolders());
+    }
+
+    public function testAFolderWithoutRepositoryIsTriedThenLeftAsItWas(): void
+    {
+        $empty = $this->workspace . '/prod';
+        $this->filesystem->mkdir($empty);
+        $repository = $this->workspace . '/depot';
+        $this->initRepository($repository);
+        $this->writeFile($repository, 'src/App.php', "v1\n");
+        $this->commitAll($repository, 'v1');
+        $head = trim($this->git(['rev-parse', 'HEAD'], $repository)->getOutput());
+        $this->workFromAnotherAccount();
+        $left   = [];
+        $runner = new GitRunner();
+        $runner->askBeforeAllowing(static function () use (&$left, $empty): bool {
+            $left[] = scandir($empty);
+
+            return true;
+        });
+
+        $runner->tryFolder($empty);
+        $runner->tryFolder($repository);
+
+        self::assertSame([['.', '..']], $left, 'Une question interrompue par Ctrl+C ne laisse pas de dépôt derrière elle.');
+        self::assertSame(['.', '..'], scandir($empty));
+        self::assertSame($head, $runner->mustRun(['rev-parse', 'HEAD'], $repository, 'Un dépôt en place n’est jamais retiré.'));
+    }
+
+    public function testAFolderStillRefusedAfterTheAgreementIsNotAskedForever(): void
+    {
+        // Configuration imposée à toutes les commandes git, qui vide la liste des dossiers autorisés.
+        $dir = $this->workspace . '/depot';
+        $this->initRepository($dir);
+        $this->workFromAnotherAccount();
+        $this->setEnvironmentVariable('GIT_CONFIG_PARAMETERS', "'safe.directory='");
+        $runner = new GitRunner();
+        $runner->askBeforeAllowing(static fn (): bool => true);
+
+        $this->expectException(DeploymentException::class);
+        $this->expectExceptionMessage('Git refuse toujours de travailler dans ce dossier');
+        $runner->damage($dir);
+    }
+
+    /** @return iterable<string, array{string, string}> Comptes tels que git les donne sous Windows, et ce qu'en dit mergit. */
+    public static function accounts(): iterable
+    {
+        $accounts = static fn (string $owner, string $user): string => "'C:/prod' is owned by:\n\t{$owner}\nbut the current user is:\n\t{$user}\nTo add an exception for this directory, call:\n";
+
+        yield 'noms, à partir de git 2.44'   => [$accounts('SERVEUR/alice (S-1-5-21-1-1001)', 'SERVEUR/bob (S-1-5-21-1-1002)'), "\n\nPropriétaire : SERVEUR\\alice. Votre compte : SERVEUR\\bob."];
+        yield 'identifiants, avant git 2.44' => [$accounts("'S-1-5-21-1-1001'", "'S-1-5-21-1-1002'"), ''];
+        yield 'terminal administrateur'      => [$accounts("'S-1-5-32-544'", "'S-1-5-21-1-1002'"), "\n\nIl a été créé depuis un terminal administrateur : relancer mergit depuis un tel terminal suffit aussi."];
+        yield 'hors de Windows'              => ["To add an exception for this directory, call:\n", ''];
+    }
+
+    #[DataProvider('accounts')]
+    public function testTheTwoAccountsAreNamedWhenGitKnowsThem(string $detail, string $expected): void
+    {
+        $message = "fatal: detected dubious ownership in repository at 'C:/prod'\n{$detail}\n\tgit config --global --add safe.directory C:/prod\n";
+
+        self::assertSame("Git refuse de travailler dans ce dossier, parce qu'il appartient à un autre compte :\n  C:/prod{$expected}", GitRunner::explainRefusal('C:/prod', $message));
     }
 
     // -------------------------------------------------------------------------

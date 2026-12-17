@@ -79,7 +79,7 @@ final class GitLogCommand extends AbstractGitCommand
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         $this->initIo($input, $output);
-        $this->runner->useOutput($output);
+        $this->useGit($this->runner, $output);
         $this->io->title('Historique de la prod');
 
         try {
