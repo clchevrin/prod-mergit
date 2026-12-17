@@ -17,6 +17,7 @@ namespace Clchevrin\ProdMergit\Tests\Integration;
 use Clchevrin\ProdMergit\Command\GitRollbackCommand;
 use Clchevrin\ProdMergit\Service\DependencyStore;
 use Clchevrin\ProdMergit\Service\GitRunner;
+use Clchevrin\ProdMergit\Service\Journal;
 use Clchevrin\ProdMergit\Service\MergitContext;
 use Clchevrin\ProdMergit\Service\ProdConsole;
 use Clchevrin\ProdMergit\Service\ProdMerger;
@@ -84,7 +85,9 @@ final class GitRollbackCommandTest extends GitWorkspaceTestCase
     public function testItReturnsBeforeTheLastDeploymentAndCanBeUndone(): void
     {
         // Après le déploiement : un correctif à chaud sur App.php, et un document déposé par un agent.
+        $this->installVendor('v1');
         $this->deploy();
+        $this->installVendor('v2');
         $this->writeFile($this->prod, 'src/App.php', "v2 corrigé à chaud\n");
         $this->writeFile($this->prod, 'public/documents/arrete-2026-118.pdf', 'pdf');
 
@@ -113,10 +116,9 @@ final class GitRollbackCommandTest extends GitWorkspaceTestCase
     public function testDependenciesFollowTheCode(): void
     {
         // vendor/ v1 mis en place par mergit, puis déploiement v2 avec son vendor/.
-        $store = new DependencyStore(new GitRunner());
-        $store->install($this->prod, $store->plan($this->prod, 'HEAD', $this->source('b1', 'v1'))[0]);
+        $this->installVendor('v1');
         $this->deploy();
-        $store->install($this->prod, $store->plan($this->prod, 'HEAD', $this->source('b2', 'v2'))[0]);
+        $this->installVendor('v2');
 
         $tester = $this->rollback([], ['o']);
 
@@ -129,8 +131,7 @@ final class GitRollbackCommandTest extends GitWorkspaceTestCase
     {
         // vendor/ v2 mis en place après le déploiement ; la version v1 n'a jamais été archivée.
         $deployment = $this->deploy();
-        $store      = new DependencyStore(new GitRunner());
-        $store->install($this->prod, $store->plan($this->prod, 'HEAD', $this->source('b2', 'v2'))[0]);
+        $this->installVendor('v2');
 
         // Entrée : réponse par défaut, le rollback est annulé.
         $cancelled = $this->rollback([], ['o', '']);
@@ -145,6 +146,42 @@ final class GitRollbackCommandTest extends GitWorkspaceTestCase
         self::assertSame($this->base, $this->head());
         self::assertStringContainsString('gardé dans sa version actuelle', $kept->getDisplay());
         self::assertSame("<?php // v2\n", file_get_contents($this->prod . '/vendor/autoload.php'));
+        self::assertStringContainsString('[OK] Prod ramenée', $kept->getDisplay(), 'vendor/ pas à jour est un choix, pas une erreur.');
+    }
+
+    public function testAnAcceptedCommandThatFailsReplacesTheOkAndItsDetailGoesToTheJournal(): void
+    {
+        $this->commitChanges($this->prod, [
+            'bin/console' => "<?php\necho \"détail complet\\n\";\nfwrite(STDERR, \"\\nIn Connexion.php line 12:\\n    \\n  connexion refusée  \\n    \\n\");\nexit(1);\n",
+        ], 'Console en panne');
+        $base = $this->head();
+        $this->installVendor('v1');
+        $this->deploy();
+        $this->installVendor('v2');
+        $journal = new Journal($this->workspace . '/log');
+
+        $tester  = $this->rollback([], ['o', 'o'], journal: $journal);
+        $display = $tester->getDisplay();
+
+        self::assertSame(Command::FAILURE, $tester->getStatusCode(), $display);
+        self::assertSame($base, $this->head(), 'Le code est revenu en arrière malgré l’échec.');
+        self::assertStringNotContainsString('[OK]', $display);
+        self::assertStringContainsString('✗ connexion refusée (Connexion.php, ligne 12)', $display);
+        self::assertStringContainsString('- php bin/console cache:clear', $display);
+        self::assertStringContainsString('mergit:rollback --annuler', $display);
+        self::assertStringNotContainsString('détail complet', $display);
+        self::assertStringContainsString('détail complet', (string) file_get_contents((string) $journal->path()));
+    }
+
+    public function testAProdLeftWithoutVendorIsAnError(): void
+    {
+        $this->deploy();
+
+        $tester = $this->rollback([], ['o']);
+
+        self::assertSame(Command::FAILURE, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertStringContainsString('vendor/ est absent de la prod', $tester->getDisplay());
+        self::assertStringNotContainsString('[OK]', $tester->getDisplay());
     }
 
     // -------------------------------------------------------------------------
@@ -155,7 +192,7 @@ final class GitRollbackCommandTest extends GitWorkspaceTestCase
      * @param array<string, mixed> $options
      * @param list<string> $inputs Réponses aux questions, dans l'ordre.
      */
-    private function rollback(array $options = [], array $inputs = [], bool $interactive = true): CommandTester
+    private function rollback(array $options = [], array $inputs = [], bool $interactive = true, ?Journal $journal = null): CommandTester
     {
         $git     = new GitRunner();
         $command = new GitRollbackCommand(
@@ -164,8 +201,11 @@ final class GitRollbackCommandTest extends GitWorkspaceTestCase
             new ProdMerger($git),
             new ProdRollback($git),
             new DependencyStore($git),
-            new ProdConsole($git),
+            new ProdConsole($git, $journal),
         );
+        if (null !== $journal) {
+            $command->useJournal($journal, $git);
+        }
 
         $tester = new CommandTester($command);
         $tester->setInputs($inputs);
@@ -185,15 +225,16 @@ final class GitRollbackCommandTest extends GitWorkspaceTestCase
         return $this->head();
     }
 
-    /** Dossier décompressé avec le composer.lock et le vendor/ d'une version. */
-    private function source(string $name, string $version): string
+    /** Met en place en prod le vendor/ d'une version, depuis un dossier décompressé, comme mergit:merge après le déploiement. */
+    private function installVendor(string $version): void
     {
-        $dir = $this->workspace . '/' . $name;
-        $this->initRepository($dir);
-        $this->writeFile($dir, 'composer.lock', self::lock($version));
-        $this->writeFile($dir, 'vendor/autoload.php', "<?php // {$version}\n");
+        $source = "{$this->workspace}/b-{$version}";
+        $this->initRepository($source);
+        $this->writeFile($source, 'composer.lock', self::lock($version));
+        $this->writeFile($source, 'vendor/autoload.php', "<?php // {$version}\n");
 
-        return $dir;
+        $store = new DependencyStore(new GitRunner());
+        $store->install($this->prod, $store->plan($this->prod, 'HEAD', $source)[0]);
     }
 
     /** @return string Dernier tag de ce préfixe, chaîne vide s'il n'y en a pas. */

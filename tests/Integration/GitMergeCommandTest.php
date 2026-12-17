@@ -198,7 +198,7 @@ final class GitMergeCommandTest extends GitWorkspaceTestCase
         $display = $tester->getDisplay();
 
         self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $display);
-        self::assertStringContainsString('Prod à jour', $display);
+        self::assertStringContainsString('[OK] Livraison terminée', $display);
         self::assertSame("v2\n", self::text($this->prod . '/src/App.php'));
         self::assertFileExists($this->prod . '/src/Export.php');
         self::assertFileExists($this->prod . '/uploads/photo.jpg');
@@ -325,17 +325,17 @@ final class GitMergeCommandTest extends GitWorkspaceTestCase
         $this->writeFile($this->source, 'vendor/autoload.php', "<?php // v1\n");
         $this->commitAll($this->source, 'Appli v1');
 
-        // Nouvelle prod : clone, puis vendor/ (indispensable), assets et cache.
+        // Nouvelle prod : clone, puis vendor/ (indispensable), cache et assets.
         $install = $this->merge([], ['o', 'o', 'o', 'o']);
 
         self::assertSame(Command::SUCCESS, $install->getStatusCode(), $install->getDisplay());
         self::assertStringContainsString('vendor/ — absent de la prod → copie indispensable', $install->getDisplay());
         self::assertSame("<?php // v1\n", file_get_contents($this->prod . '/vendor/autoload.php'));
         self::assertCount(1, glob($this->prod . '/.mergit/deps/vendor-*.zip') ?: []);
-        self::assertSame("asset-map:compile --no-interaction\ncache:clear --no-interaction\n", self::text($this->prod . '/var/console.log'));
+        self::assertSame("cache:clear --no-interaction\nasset-map:compile --no-interaction\n", self::text($this->prod . '/var/console.log'), 'Le cache d’abord : les assets se compilent avec la configuration qu’il contient.');
         self::assertSame('', $this->gitOutput(['status', '--porcelain'], $this->prod), '.mergit/ exclu, vendor/ et var/ ignorés.');
 
-        // Livraison suivante : composer.lock et vendor/ changent ; assets et cache déclinés.
+        // Livraison suivante : composer.lock et vendor/ changent ; cache et assets déclinés.
         $this->writeFile($this->source, 'composer.lock', "{\"packages\": [\"v2\"]}\n");
         $this->writeFile($this->source, 'vendor/autoload.php', "<?php // v2\n");
         $this->writeFile($this->source, 'src/App.php', "v2\n");
@@ -353,6 +353,32 @@ final class GitMergeCommandTest extends GitWorkspaceTestCase
 
         self::assertSame(Command::SUCCESS, $again->getStatusCode(), $again->getDisplay());
         self::assertStringContainsString('vendor/ : à jour', $again->getDisplay());
+    }
+
+    public function testAMissingVendorIsAnErrorWhileAnOutdatedOneIsAChoice(): void
+    {
+        // Nouvelle prod, copie de vendor/ refusée : le site ne peut pas démarrer.
+        $this->appWithVendor('v1');
+        $missing = $this->merge([], ['o', 'n']);
+
+        self::assertSame(Command::FAILURE, $missing->getStatusCode(), $missing->getDisplay());
+        self::assertStringContainsString('vendor/ est absent de la prod', $missing->getDisplay());
+        self::assertStringNotContainsString('[OK]', $missing->getDisplay());
+
+        // Même livraison relancée : la copie est proposée de nouveau.
+        $copied = $this->merge([], ['o', 'n']);
+
+        self::assertSame(Command::SUCCESS, $copied->getStatusCode(), $copied->getDisplay());
+        self::assertStringContainsString("déjà à l'état de cette livraison", $copied->getDisplay());
+        self::assertStringContainsString('[OK] Livraison terminée', $copied->getDisplay());
+
+        // Livraison v2, copie refusée : vendor/ reste en v1. Le site peut tourner avec, ce n'est pas une erreur.
+        $this->appWithVendor('v2');
+        $kept = $this->merge([], ['o', 'n', 'n']);
+
+        self::assertSame(Command::SUCCESS, $kept->getStatusCode(), $kept->getDisplay());
+        self::assertStringContainsString('[OK] Livraison terminée', $kept->getDisplay());
+        self::assertSame("<?php // v1\n", file_get_contents($this->prod . '/vendor/autoload.php'));
     }
 
     public function testAProdWhoseGitWasDeletedIsLinkedBackWithoutTouchingItsFiles(): void
@@ -379,7 +405,7 @@ final class GitMergeCommandTest extends GitWorkspaceTestCase
         $this->writeFile($this->source, 'src/App.php', "v2\n");
         $next = $this->merge([], ['o', 'n']);
 
-        self::assertStringContainsString('Prod à jour', $next->getDisplay());
+        self::assertStringContainsString('[OK] Livraison terminée', $next->getDisplay());
         self::assertSame("v2\n", self::text($this->prod . '/src/App.php'));
     }
 
@@ -419,11 +445,14 @@ final class GitMergeCommandTest extends GitWorkspaceTestCase
     {
         $this->appWithVendor('v1');
 
-        $tester = $this->merge([], ['o', 'o', 'n', 'o'], settings: new MergitSettings(postDeploy: ['app:fail', 'app:next']));
+        $tester  = $this->merge([], ['o', 'o', 'n', 'o'], settings: new MergitSettings(postDeploy: ['app:fail', 'app:next']));
+        $display = (string) preg_replace('/\s+/', ' ', $tester->getDisplay());
 
         self::assertSame(Command::FAILURE, $tester->getStatusCode(), $tester->getDisplay());
-        self::assertStringContainsString('« php bin/console app:fail » a échoué dans la prod', (string) preg_replace('/\s+/', ' ', $tester->getDisplay()));
-        self::assertStringContainsString('non proposées après cet échec : app:next', (string) preg_replace('/\s+/', ' ', $tester->getDisplay()));
+        self::assertStringContainsString('✗ échec voulu', $display);
+        self::assertStringContainsString('non proposées après cet échec : app:next', $display);
+        self::assertStringContainsString("[ERROR] Le code est en place, mais tout n'a pas réussi. En échec : - php bin/console app:fail", $display);
+        self::assertStringNotContainsString('[OK]', $display);
         self::assertSame("app:fail --no-interaction\n", self::text($this->prod . '/var/console.log'));
     }
 

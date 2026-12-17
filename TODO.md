@@ -125,7 +125,7 @@ Toutes respectent la verbosité (`-v` : commandes git exécutées ; `-vv` : leur
    - ensuite : `Recompiler les assets dans public/ (asset-map:compile) ? [o/N]`
      (recommandé si `importmap.php` ou `assets/` ont changé), puis
      `Vider le cache (cache:clear) ? [o/N]` — accord donné pour les deux.
-     Exécutés avec le `bin/console` de la prod (cwd = prod).
+     Exécutés avec le `bin/console` de la prod (cwd = prod). Ordre inversé depuis : décision 28.
 8. **Commit normé** : `Déploiement 2026-11-30 16:20 — <message -m>` avec trailers
    `Source-HEAD: <sha>` et `Livraison: <sha du commit relais>`. `log` s'appuie dessus.
 9. **Mode non interactif (`-n`)** : toutes les réponses valent « non » → rien n'est
@@ -215,6 +215,16 @@ Toutes respectent la verbosité (`-v` : commandes git exécutées ; `-vv` : leur
     suivre. Git ne remonte jamais au-dessus du dossier demandé (`GIT_CEILING_DIRECTORIES`).
     Le garde-fou `Source-HEAD` (décision « sans échappatoire ») pose désormais la question quand
     l'archive ne connaît pas du tout le commit ; il bloque toujours quand elle le connaît.
+28. **Fin de déploiement** (16/12) : `[OK]` veut dire que toutes les étapes acceptées ont réussi. Il
+    vient en dernier, posé par `AbstractGitCommand::conclude()` pour `merge`, `audit` et `rollback`.
+    Sinon `[ERROR]` et code retour 1 ; la cause tient en une ou deux lignes (`ProdConsole::cause()`),
+    le détail est dans le journal. Refuser une étape est un choix, pas un échec. `vendor/` absent ou
+    vide à la fin est une erreur ; présent mais pas à jour, c'est le choix de celui qui déploie.
+    `cache:clear` passe avant `asset-map:compile`, et les dossiers de `var/cache` sont d'abord
+    supprimés (`ProdConsole::dropCache()`). Cas concret : en `APP_ENV=prod`, un rollback retire
+    Monolog ; `cache:clear` démarrait sur le cache de la version annulée, échouait, et le site restait
+    en erreur 500. Une commande lancée depuis la prod garde le conteneur compilé dont elle se sert :
+    Symfony y charge encore un service à la toute fin (erreur fatale sous Windows sans cela).
 
 ## Déroulé cible de `mergit:merge` (lancé depuis B)
 
@@ -241,7 +251,7 @@ Toutes respectent la verbosité (`-v` : commandes git exécutées ; `-vv` : leur
    `merge --no-commit --no-ff` (`--allow-unrelated-histories` si pas d'ancêtre commun) ;
    restauration des suppressions refusées ; conflits → liste + renvoi vers `audit` ;
    sinon commit normé.
-9. Dépendances, puis asset-map:compile, puis cache:clear (questions du point 7).
+9. Dépendances, puis cache:clear, puis asset-map:compile (questions du point 7, ordre du point 28).
 
 Rappel à afficher : les marqueurs n'apparaissent que là où dév **et** prod ont modifié la
 même zone ; un fichier modifié seulement en dév est appliqué directement. La relecture

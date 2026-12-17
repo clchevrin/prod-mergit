@@ -47,7 +47,7 @@ use Symfony\Component\Console\Output\OutputInterface;
  *      dépendances actuelles. Par défaut, et en mode non interactif (-n) : annuler.
  *   3. Confirmation. Les fichiers suivis modifiés sur le serveur sont d'abord commités (« Delta prod ») ;
  *      un tag garde l'état quitté, puis « reset --hard » ramène la prod à l'état visé.
- *   4. Dépendances restaurées depuis leurs archives, puis asset-map:compile et cache:clear proposés.
+ *   4. Dépendances restaurées depuis leurs archives, puis cache:clear et asset-map:compile proposés.
  *
  * Les fichiers non suivis ou ignorés (uploads, var/) ne sont pas touchés.
  */
@@ -186,7 +186,7 @@ final class GitRollbackCommand extends AbstractGitCommand
     }
 
     /**
-     * Étapes communes : ce qui sera retiré, dépendances, confirmation, retour, puis dépendances, assets et cache.
+     * Étapes communes : ce qui sera retiré, dépendances, confirmation, retour, puis dépendances, cache et assets.
      *
      * @param string $tagPrefix Tag posé sur l'état quitté.
      *
@@ -241,15 +241,14 @@ final class GitRollbackCommand extends AbstractGitCommand
         );
 
         $this->restoreDependencies($prod, $before);
-        $ok = $this->offerAssetsAndCache($this->console, $prod, $before);
-
-        $this->io->success("Prod ramenée à l'état visé. L'état quitté est gardé par le tag « {$tag} ».");
+        $failed = $this->offerAssetsAndCache($this->console, $prod, $before);
+        $status = $this->conclude($this->console, $prod, "Prod ramenée à l'état visé. L'état quitté est gardé par le tag « {$tag} ».", $failed);
         $this->io->writeln(ProdRollback::TAG_PREFIX === $tagPrefix
             ? 'Pour revenir sur ce rollback : <comment>php bin/console mergit:rollback --annuler</comment>'
             : "Pour revenir sur cette annulation : <comment>git reset --hard {$tag}</comment> dans la prod.");
         $this->io->newLine();
 
-        return $ok ? Command::SUCCESS : Command::FAILURE;
+        return $status;
     }
 
     /**

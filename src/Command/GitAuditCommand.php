@@ -172,13 +172,13 @@ final class GitAuditCommand extends AbstractGitCommand
             fn (): string => $this->merger->finalize($target, $report->resolved),
             fn (string $sha): string => OutputFormatter::escape(trim($this->runner->run(['log', '-1', '--format=%h %s', $sha], $target)->getOutput())),
         );
-        $this->io->success('Fusion bouclée.');
 
         // Les archives préparées par mergit:merge suffisent ; lancé depuis B, l'audit peut aussi y prendre ce qui manquerait.
         $source = $this->context->targetIsProject() ? null : $this->context->projectDir();
         $this->offerDependencies($this->dependencies, $target, $source, 'HEAD^1');
+        $failed = $this->offerAssetsAndCache($this->console, $target, 'HEAD^1', $this->settings->postDeploy);
 
-        return $this->offerAssetsAndCache($this->console, $target, 'HEAD^1', $this->settings->postDeploy) ? Command::SUCCESS : Command::FAILURE;
+        return $this->conclude($this->console, $target, 'Fusion bouclée.', $failed);
     }
 
     /**

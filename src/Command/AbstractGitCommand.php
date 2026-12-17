@@ -166,8 +166,11 @@ abstract class AbstractGitCommand extends Command
     }
 
     /**
-     * Propose asset-map:compile (si la prod utilise AssetMapper), cache:clear, puis les commandes « post_deploy »,
+     * Propose cache:clear, asset-map:compile (si la prod utilise AssetMapper), puis les commandes « post_deploy »,
      * avec le bin/console de la prod.
+     *
+     * Le cache d'abord : asset-map:compile lit la configuration qu'il contient. Cas concret : une livraison ajoute le dossier
+     * theme/ à asset_mapper.yaml ; compilés sur l'ancien cache, les assets de theme/ manqueraient.
      *
      * Chaque commande tourne dans son propre processus : lancée depuis la prod juste après le remplacement
      * de vendor/, elle démarre sur le nouveau. Une commande « post_deploy » qui échoue arrête les suivantes :
@@ -176,69 +179,110 @@ abstract class AbstractGitCommand extends Command
      * @param string|null $before Code d'avant ; null pour une nouvelle prod, où la compilation est recommandée.
      * @param list<string> $postDeploy Commandes du projet à proposer ensuite (jamais au rollback : il ne ramène pas la base).
      *
-     * @return bool False si une commande de la prod a échoué (l'erreur est affichée).
+     * @return list<string> Commandes acceptées qui ont échoué, leur cause déjà affichée : à donner à {@see self::conclude()}.
      */
-    protected function offerAssetsAndCache(ProdConsole $console, string $prodDir, ?string $before, array $postDeploy = []): bool
+    protected function offerAssetsAndCache(ProdConsole $console, string $prodDir, ?string $before, array $postDeploy = []): array
     {
         if (!$console->isAvailable($prodDir)) {
-            $this->io->note('bin/console ou vendor/ absent de la prod : asset-map:compile, cache:clear et les commandes post_deploy ne peuvent pas y être lancés.');
+            // Sans vendor/, conclude() en fait une erreur : inutile de le dire deux fois.
+            if (!$console->lacksVendor($prodDir)) {
+                $this->io->note('bin/console absent de la prod : cache:clear, asset-map:compile et les commandes post_deploy ne peuvent pas y être lancés.');
+            }
 
-            return true;
+            return [];
         }
 
-        $ok = true;
+        $failed = [];
+        if (!$this->offerCommand($console, $prodDir, 'cache:clear', 'Vider le cache de la prod (cache:clear) ?')) {
+            $failed[] = 'cache:clear';
+        }
         if ($console->usesAssetMapper($prodDir)) {
             $hint = $console->assetsChanged($prodDir, $before) ? ' (recommandé : importmap.php ou assets/ ont changé)' : '';
-            if ($this->io->confirm("Recompiler les assets dans public/ (asset-map:compile) ?{$hint}")) {
-                $ok = $this->runProdConsole($console, $prodDir, 'asset-map:compile');
+            if (!$this->offerCommand($console, $prodDir, 'asset-map:compile', "Recompiler les assets dans public/ (asset-map:compile) ?{$hint}")) {
+                $failed[] = 'asset-map:compile';
             }
-        }
-        if ($this->io->confirm('Vider le cache de la prod (cache:clear) ?')) {
-            $ok = $this->runProdConsole($console, $prodDir, 'cache:clear') && $ok;
         }
 
         foreach ($postDeploy as $index => $command) {
-            if (!$this->io->confirm("Lancer « php bin/console {$command} » dans la prod ?")) {
+            if ($this->offerCommand($console, $prodDir, $command, "Lancer « php bin/console {$command} » dans la prod ?")) {
                 continue;
             }
-            if (!$this->runProdConsole($console, $prodDir, $command)) {
-                $left = \array_slice($postDeploy, $index + 1);
-                if ([] !== $left) {
-                    $this->io->note("Commandes post_deploy non proposées après cet échec : " . implode(', ', $left));
-                }
-
-                return false;
+            $failed[] = $command;
+            $left     = \array_slice($postDeploy, $index + 1);
+            if ([] !== $left) {
+                $this->io->note('Commandes post_deploy non proposées après cet échec : ' . implode(', ', $left));
             }
+
+            break;
         }
 
-        return $ok;
+        return $failed;
     }
 
     /**
+     * Termine un déploiement ou un rollback : « [OK] » seulement si tout ce qui a été accepté a réussi.
+     *
+     * Une prod sans vendor/ est une erreur, même si la copie a été refusée : le site ne peut pas démarrer. Un vendor/ présent mais
+     * pas à la version attendue n'en est pas une : c'est un choix, et le site peut très bien fonctionner.
+     *
+     * @param string $success Message de réussite.
+     * @param list<string> $failed Commandes de la prod qui ont échoué.
+     *
+     * @return int Code retour de la commande.
+     */
+    protected function conclude(ProdConsole $console, string $prodDir, string $success, array $failed): int
+    {
+        if ($console->lacksVendor($prodDir)) {
+            $this->io->error(
+                "Le code est en place, mais vendor/ est absent de la prod, ou vide : le site ne peut pas démarrer.\n"
+                . 'Pour le copier, lancez « mergit:merge » depuis le dossier décompressé.',
+            );
+
+            return Command::FAILURE;
+        }
+        if ([] !== $failed) {
+            $this->io->error("Le code est en place, mais tout n'a pas réussi. En échec :\n - php bin/console " . implode("\n - php bin/console ", $failed));
+
+            return Command::FAILURE;
+        }
+        $this->io->success($success);
+
+        return Command::SUCCESS;
+    }
+
+    /**
+     * Propose une commande de la prod et la lance si la réponse est oui.
+     *
+     * Si elle échoue, sa cause s'affiche en une ou deux lignes ; sa sortie complète est dans le journal.
+     *
      * @param string $command Commande et ses arguments, séparés par des espaces (« doctrine:migrations:migrate --allow-no-migration »).
      *
-     * @return bool True si la commande de la prod a réussi ; sinon son erreur est affichée.
+     * @return bool False si la commande a été acceptée et a échoué.
      */
-    private function runProdConsole(ProdConsole $console, string $prodDir, string $command): bool
+    private function offerCommand(ProdConsole $console, string $prodDir, string $command, string $question): bool
     {
+        if (!$this->io->confirm($question)) {
+            return true;
+        }
+
         $args    = preg_split('/\s+/', trim($command), -1, \PREG_SPLIT_NO_EMPTY) ?: [$command];
         $process = $this->io->step(
             "php bin/console {$command}:",
             fn (): Process => $console->run($prodDir, $args),
             static fn (Process $process): string => $process->isSuccessful() ? 'fait' : 'échec',
         );
-        $detail = OutputFormatter::escape(trim($process->getErrorOutput() ?: $process->getOutput()));
 
+        // Sans journal (dossier var/log en lecture seule), l'écran est le seul endroit où lire le détail d'un échec.
+        $detail = trim($process->getErrorOutput() . "\n" . $process->getOutput());
+        if ('' !== $detail && ($this->io->isVeryVerbose() || (!$process->isSuccessful() && true !== $this->journal?->isOpen()))) {
+            $this->io->detail(OutputFormatter::escape($detail));
+        }
         if (!$process->isSuccessful()) {
-            $this->io->error("« php bin/console {$command} » a échoué dans la prod :\n{$detail}");
-
-            return false;
-        }
-        if ($this->io->isVeryVerbose() && '' !== $detail) {
-            $this->io->detail($detail);
+            $this->io->failure(OutputFormatter::escape(ProdConsole::cause($process)));
+            $this->io->newLine();
         }
 
-        return true;
+        return $process->isSuccessful();
     }
 
     /** Clôt le journal et l'annonce ; s'il n'a pas pu être écrit, n'affiche rien. */

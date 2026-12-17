@@ -341,7 +341,7 @@ Déroulé :
    trailers `Source-HEAD` (HEAD de dév d'origine) et `Livraison`. Avec conflits : les dépendances
    de la livraison sont **archivées dans la prod** (rien n'est remplacé), puis viennent la liste
    (`chemin absolu:ligne`, cliquable dans PhpStorm) et un renvoi vers `mergit:audit`.
-9. **Dépendances, assets, cache, `post_deploy`** (voir plus bas).
+9. **Dépendances, cache, assets, `post_deploy`** (voir plus bas).
 
 Le rapport annonce toujours la nature de la prod, **avant** la question : une faute de frappe
 dans `MERGIT_TARGET_DIR` se voit (« nouvelle prod — le dossier n'existe pas : il sera créé… »).
@@ -355,7 +355,7 @@ une suppression.
 un fichier modifié seulement en dév est appliqué directement. La relecture complète, c'est le
 rapport, avant la fusion.
 
-#### Dépendances, assets, cache, `post_deploy`
+#### Dépendances, cache, assets, `post_deploy`
 
 Pour chaque dossier présent — `vendor/` (d'après `composer.lock`), `node_modules/`
 (`package-lock.json`), `assets/vendor/` (`importmap.php`) — la version qu'attend le code est
@@ -383,9 +383,12 @@ Dépendances:
   dans `.mergit/deps` après une mise en place ; la version en place et celle qu'elle remplace ne
   sont jamais supprimées. Un rollback plus ancien tombe dans le cas « archive introuvable »
   (voir `mergit:rollback`).
+- Puis `Vider le cache de la prod (cache:clear) ? [o/N]`. Les dossiers de `var/cache` sont d'abord
+  supprimés : `cache:clear` est elle-même une commande Symfony, et en `APP_ENV=prod` elle ne démarre
+  pas sur le cache d'une version dont un paquet vient de disparaître.
 - Puis `Recompiler les assets dans public/ (asset-map:compile) ? [o/N]` — seulement si la prod a
-  un `importmap.php`, recommandé quand `importmap.php` ou `assets/` ont changé — et
-  `Vider le cache de la prod (cache:clear) ? [o/N]`.
+  un `importmap.php`, recommandé quand `importmap.php` ou `assets/` ont changé. Après le cache : la
+  compilation lit la configuration qu'il contient.
 - Enfin chaque commande `post_deploy`, dans l'ordre : `Lancer « php bin/console
   doctrine:migrations:migrate » dans la prod ? [o/N]`. Une commande qui échoue arrête les
   suivantes : une migration ratée ne doit pas être suivie d'un traitement qui compte sur elle.
@@ -395,6 +398,19 @@ question a déjà été posée), et **sans** les variables chargées depuis le `
 `APP_ENV=dev` dans B ne doit pas décider du cache de la prod.
 
 Quand la prod est déjà à jour, `mergit:merge` ne propose que les dépendances restées en retard.
+
+**`[OK]` ou `[ERROR]`.** Le résultat s'affiche en dernier, pour `merge`, `audit` et `rollback`. `[OK]`
+veut dire que tout ce qui a été accepté a réussi ; répondre non est un choix, pas un échec.
+
+| À la fin | Résultat |
+|---|---|
+| tout ce qui a été accepté a réussi | `[OK]` |
+| une commande acceptée a échoué | `[ERROR]`, code retour 1 |
+| `vendor/` absent de la prod, ou vide | `[ERROR]`, code retour 1 : le site ne peut pas démarrer |
+| `vendor/` présent, mais pas à la version attendue | `[OK]` : la copie sera proposée à la prochaine fusion |
+
+Sous la commande qui échoue, la cause tient en une ou deux lignes. Sa sortie complète est dans le
+journal, et à l'écran en `-vv`.
 
 ### `mergit:audit` — dossier décompressé ou production
 
@@ -427,7 +443,7 @@ l'audit liste ce qui reste ; on le relance après chaque série d'arbitrages.
 Quand plus rien n'attend, le commit de déploiement est créé avec le message préparé par
 `mergit:merge`. **Seuls les fichiers de la fusion sont indexés** : un document déposé en prod
 pendant l'arbitrage n'entre pas dans le commit de déploiement (un rollback l'effacerait sinon) ;
-il partira au prochain `Delta prod`. Viennent ensuite dépendances, assets, cache et commandes
+il partira au prochain `Delta prod`. Viennent ensuite dépendances, cache, assets et commandes
 `post_deploy`, comme après `mergit:merge`. Les dépendances viennent des archives que
 `mergit:merge` a préparées dans la prod au moment du conflit : l'audit les trouve même lancé depuis
 la prod, qui ne sait pas où est B.
@@ -448,7 +464,7 @@ php bin/console mergit:rollback --annuler
 3. Les dépendances reviennent à la version qu'attend le code visé, depuis leurs archives. Si une
    archive a été supprimée à la main : choix entre **annuler le rollback** (par défaut, et en
    `-n`) et **ramener le code en gardant les dépendances actuelles**.
-4. `asset-map:compile` et `cache:clear` sont proposés. Les commandes `post_deploy` ne le sont
+4. `cache:clear` et `asset-map:compile` sont proposés. Les commandes `post_deploy` ne le sont
    pas : **un rollback ramène le code, pas la base de données**. Après une migration Doctrine, le
    schéma reste dans son nouvel état ; c'est à vous de décider s'il faut la défaire
    (`doctrine:migrations:migrate prev`), avant le rollback, tant que le code qui la connaît est

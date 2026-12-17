@@ -64,9 +64,9 @@ use Symfony\Component\Console\Output\OutputInterface;
  *      archivées dans la prod (pour un audit lancé d'où l'on veut), liste et renvoi vers mergit:audit,
  *      sinon commit de déploiement normé.
  *   9. Dépendances (copie proposée pour chaque dossier dont la version en place diffère de celle
- *      qu'attend le code), puis asset-map:compile, cache:clear et les commandes « post_deploy »,
+ *      qu'attend le code), puis cache:clear, asset-map:compile et les commandes « post_deploy »,
  *      chacun après confirmation. Quand la prod est déjà à jour, seules les dépendances restées en
- *      retard sont proposées.
+ *      retard sont proposées. « [OK] » vient en dernier, si tout ce qui a été accepté a réussi.
  *
  * « --abort » abandonne une fusion restée en conflit, après confirmation.
  */
@@ -235,15 +235,22 @@ final class GitMergeCommand extends AbstractGitCommand
             if ($simulation->isNoop() && !$relink && 0 !== $missing && !$dryRun && $this->io->confirm("Remettre les {$missing} fichier(s) absent(s) de la prod ?")) {
                 $this->recordServerChanges($target);
                 $this->restore($target, $delivery, $simulation);
-                $this->io->success("Prod complétée :\n{$target}");
 
-                return $this->finish($target, $source, 'HEAD^1');
+                return $this->finish($target, $source, 'HEAD^1', "Prod complétée :\n{$target}");
             }
             if ($simulation->isNoop() && !$relink) {
-                $this->io->success("La prod est déjà à l'état de cette livraison : la fusion n'aurait aucun effet.");
+                $noop = "La prod est déjà à l'état de cette livraison : la fusion n'aurait aucun effet.";
+                if ($dryRun) {
+                    $this->io->success($noop);
 
-                // Code à jour : seules les dépendances restées en retard sont proposées (assets et cache s'il y a eu copie).
-                return $dryRun ? Command::SUCCESS : $this->finish($target, $source, null, codeChanged: false);
+                    return Command::SUCCESS;
+                }
+
+                // Code à jour : seules les dépendances restées en retard sont proposées (cache et assets s'il y a eu copie).
+                $this->io->ok($noop);
+                $this->io->newLine();
+
+                return $this->finish($target, $source, null, "Livraison terminée :\n{$target}", codeChanged: false);
             }
             if ($dryRun) {
                 $this->io->success("Simulation terminée : rien n'a été fusionné, et la référence temporaire du relais a été retirée.");
@@ -350,7 +357,7 @@ final class GitMergeCommand extends AbstractGitCommand
 
     /**
      * Étapes 7 à 9 côté prod : la prépare selon son état, fusionne, boucle ou renvoie vers l'audit, puis
-     * propose dépendances, assets et cache.
+     * propose dépendances, cache et assets.
      *
      * @throws DeploymentException
      */
@@ -371,9 +378,8 @@ final class GitMergeCommand extends AbstractGitCommand
                 fn (): int => $this->merger->install($target, $remote, $relay),
                 static fn (int $files): string => "clone du relais, {$files} fichier(s) déposé(s)",
             );
-            $this->io->success("Nouvelle prod installée à partir du relais :\n{$target}");
 
-            return $this->finish($target, $source, null);
+            return $this->finish($target, $source, null, "Nouvelle prod installée à partir du relais :\n{$target}");
         }
 
         if (ProdState::WithoutHistory === $simulation->prodState) {
@@ -392,9 +398,7 @@ final class GitMergeCommand extends AbstractGitCommand
 
         // Historique repris de la livraison même que l'on déploie : la prod la contient déjà, git n'aurait rien à fusionner.
         if ($this->merger->contains($target, $delivery->sha)) {
-            $this->io->success("Historique de la prod rétabli, aucune autre modification :\n{$target}");
-
-            return $this->finish($target, $source, null, codeChanged: $restoreMissing);
+            return $this->finish($target, $source, null, "Historique de la prod rétabli, aucune autre modification :\n{$target}", codeChanged: $restoreMissing);
         }
 
         $this->io->step(
@@ -435,7 +439,7 @@ final class GitMergeCommand extends AbstractGitCommand
                 'Si « php bin/console » ne démarre plus dans la prod (marqueur dans un fichier chargé au démarrage,',
                 'comme src/Kernel.php), lancez-le depuis ce dossier.',
                 "L'audit liste ce qui reste, pose les questions pour les suppressions et les binaires, puis boucle la",
-                'fusion quand tout est arbitré ; il proposera ensuite les dépendances, les assets, le cache et les',
+                'fusion quand tout est arbitré ; il proposera ensuite les dépendances, le cache, les assets et les',
                 'commandes post_deploy.',
                 'Pour tout abandonner : <comment>php bin/console mergit:merge --abort</comment>',
             ]);
@@ -449,9 +453,8 @@ final class GitMergeCommand extends AbstractGitCommand
             fn (): string => $this->merger->finalize($target),
             fn (string $sha): string => $this->describe($sha, $target),
         );
-        $this->io->success("Prod à jour :\n{$target}");
 
-        return $this->finish($target, $source, 'HEAD^1');
+        return $this->finish($target, $source, 'HEAD^1', "Livraison terminée :\n{$target}");
     }
 
     /** @throws DeploymentException */
@@ -475,22 +478,21 @@ final class GitMergeCommand extends AbstractGitCommand
     }
 
     /**
-     * Étape 9 : dépendances, puis assets, cache et commandes post_deploy, chacun après confirmation.
+     * Étape 9 : dépendances, puis cache, assets et commandes post_deploy, chacun après confirmation.
      *
      * @param string|null $before Code d'avant le déploiement ; null pour une nouvelle prod ou un simple rattrapage.
-     * @param bool $codeChanged False quand le code était déjà à jour : assets et cache ne sont proposés que si une
+     * @param string $success Message de réussite, affiché une fois toutes ces étapes passées.
+     * @param bool $codeChanged False quand le code était déjà à jour : cache et assets ne sont proposés que si une
      *                          dépendance vient d'être copiée.
      *
      * @throws DeploymentException
      */
-    private function finish(string $target, string $source, ?string $before, bool $codeChanged = true): int
+    private function finish(string $target, string $source, ?string $before, string $success, bool $codeChanged = true): int
     {
         $copied = $this->offerDependencies($this->dependencies, $target, $source, $before);
-        if (!$codeChanged && !$copied) {
-            return Command::SUCCESS;
-        }
+        $failed = $codeChanged || $copied ? $this->offerAssetsAndCache($this->console, $target, $before, $this->settings->postDeploy) : [];
 
-        return $this->offerAssetsAndCache($this->console, $target, $before, $this->settings->postDeploy) ? Command::SUCCESS : Command::FAILURE;
+        return $this->conclude($this->console, $target, $success, $failed);
     }
 
     /**
