@@ -22,6 +22,7 @@ use Clchevrin\ProdMergit\Model\Dependency;
 use Clchevrin\ProdMergit\Service\GitRunner;
 use Clchevrin\ProdMergit\Service\IgnoreChecker;
 use Clchevrin\ProdMergit\Service\MergitSettings;
+use Clchevrin\ProdMergit\Service\PathPackages;
 use FilesystemIterator;
 use InvalidArgumentException;
 use RecursiveCallbackFilterIterator;
@@ -56,6 +57,9 @@ final class GitPackCommand extends AbstractGitCommand
      * les descripteurs, puis on la rouvre en ajout.
      */
     private const FLUSH_EVERY = 2000;
+
+    /** Fin du nom de l'archive tant qu'elle n'est pas complète. */
+    private const PARTIAL = '.partiel';
 
     /** Nombre maximum d'éléments écartés affichés avant troncature. */
     private const MAX_SKIPPED = 20;
@@ -177,6 +181,12 @@ final class GitPackCommand extends AbstractGitCommand
         }
         $this->io->finishProcess($archivePath);
 
+        $previous = $this->previousArchives($archivePath, $rootName);
+        if ([] !== $previous) {
+            $this->io->stepTitle((1 === \count($previous) ? 'Archive précédente trouvée, remplacée' : \count($previous) . ' archives précédentes trouvées, remplacées') . ' dès que la nouvelle sera complète:');
+            $this->io->shortListing(array_map(fn (string $file): string => basename($file) . " — {$this->humanSize((int) filesize($file))}, du " . date('d/m/Y à H:i', (int) filemtime($file)), $previous));
+        }
+
         // --- Étape 2 : parcours du projet. ---------------------------------------
         $this->io->stepTitle('Inventaire du projet:');
         $this->io->startProcess();
@@ -195,11 +205,13 @@ final class GitPackCommand extends AbstractGitCommand
         $this->io->stepTitle('Compression:');
         $this->io->startProcess();
 
-        $zip  = new ZipArchive();
-        $code = $zip->open($archivePath, ZipArchive::CREATE | ZipArchive::OVERWRITE);
+        // Sous un nom provisoire : tant que la nouvelle archive n'est pas complète et acceptée, la précédente reste en place.
+        $partial = $archivePath . self::PARTIAL;
+        $zip     = new ZipArchive();
+        $code    = $zip->open($partial, ZipArchive::CREATE | ZipArchive::OVERWRITE);
         if (true !== $code) {
             $this->io->finishProcess('');
-            $this->io->error("Impossible de créer l'archive « {$archivePath} » (code ZipArchive : {$code}).");
+            $this->io->error("Impossible de créer l'archive « {$partial} » (code ZipArchive : {$code}).");
 
             return Command::FAILURE;
         }
@@ -214,7 +226,7 @@ final class GitPackCommand extends AbstractGitCommand
         foreach ($scan['files'] as $relative) {
             if (!$zip->addFile($root . '/' . $relative, $rootName . '/' . $relative)) {
                 $zip->close();
-                @unlink($archivePath);
+                @unlink($partial);
                 $this->io->finishProcess('');
                 $this->io->error("Échec de l'ajout de « {$relative} » à l'archive. Archive incomplète supprimée.");
 
@@ -223,8 +235,8 @@ final class GitPackCommand extends AbstractGitCommand
 
             // Écriture périodique : sans elle, les descripteurs de fichiers s'accumulent.
             if (0 === ++$added % self::FLUSH_EVERY) {
-                if (!$zip->close() || true !== $zip->open($archivePath)) {
-                    @unlink($archivePath);
+                if (!$zip->close() || true !== $zip->open($partial)) {
+                    @unlink($partial);
                     $this->io->finishProcess('');
                     $this->io->error("Échec de l'écriture de l'archive après {$added} fichier(s). Archive incomplète supprimée.");
 
@@ -235,7 +247,7 @@ final class GitPackCommand extends AbstractGitCommand
         }
 
         if (!$zip->close()) {
-            @unlink($archivePath);
+            @unlink($partial);
             $this->io->finishProcess('');
             $this->io->error("Échec de la finalisation de l'archive. Archive incomplète supprimée.");
 
@@ -244,14 +256,14 @@ final class GitPackCommand extends AbstractGitCommand
         $this->io->finishProcess("{$added} fichier(s) compressé(s)");
 
         // --- Étape 4 : taille, mesurée sur le zip écrit (vendor/ se compresse beaucoup). --
-        clearstatcache(true, $archivePath);
-        $size = (int) filesize($archivePath);
+        clearstatcache(true, $partial);
+        $size = (int) filesize($partial);
         if (null !== $settings['maxSize'] && $size > $settings['maxSize']) {
-            $heaviest = $this->heaviest($archivePath, $rootName);
-            @unlink($archivePath);
+            $heaviest = $this->heaviest($partial, $rootName);
+            @unlink($partial);
             $this->io->error(
                 "L'archive fait {$this->humanSize($size)}, au-delà de la limite de {$this->humanSize($settings['maxSize'])} ({$settings['sizeOrigin']}) :"
-                . ' elle a été supprimée.',
+                . ' elle a été supprimée.' . ([] === $previous ? '' : " Aucune archive précédente n'a été touchée."),
             );
             $this->io->stepTitle('Le plus lourd, une fois compressé:');
             $this->io->listing($heaviest);
@@ -264,7 +276,18 @@ final class GitPackCommand extends AbstractGitCommand
             return Command::FAILURE;
         }
 
-        // --- Étape 5 : récapitulatif. --------------------------------------------
+        // --- Étape 5 : mise en place, à la suite de quoi les archives précédentes peuvent partir. --
+        if (!@rename($partial, $archivePath)) {
+            $this->io->error("L'archive est complète, mais n'a pas pu prendre son nom : {$archivePath}\nFermez ce qui l'utilise, ou prenez-la sous son nom provisoire : {$partial}");
+
+            return Command::FAILURE;
+        }
+        $kept = array_values(array_filter($previous, static fn (string $file): bool => $file !== $archivePath && !@unlink($file)));
+        if ([] !== $kept) {
+            $this->io->note("À supprimer à la main, un autre programme l'utilise :\n" . implode("\n", $kept));
+        }
+
+        // --- Étape 6 : récapitulatif. --------------------------------------------
         $this->io->map([
             'archive        ' => $archivePath,
             'racine interne ' => $rootName . '/',
@@ -274,7 +297,8 @@ final class GitPackCommand extends AbstractGitCommand
 
         $this->reportSkipped($scan['excluded'], 'Exclus par la configuration ou les options');
         $this->reportSkipped($scan['links'], 'Liens symboliques ignorés (leur cible n’aurait pas de sens sur le serveur)');
-        $this->reportSkipped($scan['archives'], 'Archives précédentes ignorées (elles auraient gonflé celle-ci)');
+        $this->reportSkipped(array_values(array_diff($scan['archives'], array_map(static fn (string $file): string => substr($file, \strlen($root) + 1), $previous))), 'Archives précédentes ignorées (elles auraient gonflé celle-ci)');
+        $this->reportPathPackages($root, $scan['packages']);
 
         $this->io->success('Archive prête à être transportée sur le serveur.');
 
@@ -346,15 +370,14 @@ final class GitPackCommand extends AbstractGitCommand
      * @param string $archivePath Chemin de l'archive en cours de production.
      * @param list<string> $exclusions Chemins à laisser de côté, relatifs à la racine (casse ignorée, comme sous Windows).
      *
-     * @return array{files: list<string>, dirs: list<string>, links: list<string>, archives: list<string>, excluded: list<string>}
-     *         Chemins relatifs à la racine du projet.
+     * @return array{files: list<string>, dirs: list<string>, links: list<string>, archives: list<string>, excluded: list<string>, packages: list<string>}
+     *         Chemins relatifs à la racine du projet ; « packages » : paquets de vendor/ qui n'y sont qu'un lien, leurs fichiers étant dans « files ».
      */
     private function scan(string $root, string $rootName, string $archivePath, array $exclusions = []): array
     {
-        $files = $dirs = $links = $archives = $excluded = [];
+        $files = $dirs = $links = $archives = $excluded = $packages = [];
 
-        // Nom des archives déjà produites par cette commande : « <projet>-<horodatage>.zip ».
-        $archivePattern  = '/^' . preg_quote($rootName, '/') . '-\d{8}-\d{6}\.zip$/i';
+        $archivePattern  = self::archivePattern($rootName);
         $currentArchive  = str_replace('\\', '/', $archivePath);
         $rootLength      = \strlen($root) + 1;
         $excludedPaths   = array_map(strtolower(...), $exclusions);
@@ -366,34 +389,31 @@ final class GitPackCommand extends AbstractGitCommand
 
         $filter = new RecursiveCallbackFilterIterator(
             $directory,
-            function (SplFileInfo $file) use (&$links, &$archives, &$excluded, $root, $rootLength, $archivePattern, $currentArchive, $excludedPaths): bool {
-                $path = str_replace('\\', '/', $file->getPathname());
+            function (SplFileInfo $file) use (&$links, &$archives, &$excluded, &$packages, $rootLength, $archivePattern, $currentArchive, $excludedPaths): bool {
+                $path     = str_replace('\\', '/', $file->getPathname());
+                $relative = substr($path, $rootLength);
 
-                // Les liens symboliques feraient boucler le parcours (node_modules en est plein).
-                if ($file->isLink()) {
-                    $links[] = substr($path, $rootLength);
+                // Les liens feraient boucler le parcours (node_modules en est plein) ; d'un paquet lié, les fichiers sont ajoutés plus bas.
+                if (PathPackages::isLink($path)) {
+                    if (1 === preg_match('#^vendor/[^/]+/[^/]+$#', $relative) && PathPackages::isLinkedPackage($path)) {
+                        $packages[] = $relative;
+                    } else {
+                        $links[] = $relative;
+                    }
 
                     return false;
                 }
 
                 // Exclusions : un dossier exclu n'est pas parcouru.
-                $relative = substr($path, $rootLength);
                 if (\in_array(strtolower($relative), $excludedPaths, true)) {
                     $excluded[] = $relative;
 
                     return false;
                 }
 
-                // L'archive en cours d'écriture ne peut évidemment pas s'inclure elle-même.
-                if ($path === $currentArchive) {
-                    return false;
-                }
-
-                // Les archives des transferts précédents, à la racine du projet.
-                if (str_replace('\\', '/', $file->getPath()) === $root
-                    && 1 === preg_match($archivePattern, $file->getFilename())
-                ) {
-                    $archives[] = $file->getFilename();
+                // Les archives des transferts précédents, où qu'elles soient dans le projet : l'une dans l'autre, elles doubleraient à chaque fois.
+                if (\in_array($path, [$currentArchive, $currentArchive . self::PARTIAL], true) || 1 === preg_match($archivePattern, $file->getFilename())) {
+                    $archives[] = $relative;
 
                     return false;
                 }
@@ -416,7 +436,54 @@ final class GitPackCommand extends AbstractGitCommand
             }
         }
 
-        return ['files' => $files, 'dirs' => $dirs, 'links' => $links, 'archives' => $archives, 'excluded' => $excluded];
+        foreach ($packages as $package) {
+            $content = PathPackages::content("{$root}/{$package}");
+            $inside  = static fn (string $path): string => "{$package}/{$path}";
+            $dirs    = [...$dirs, $package, ...array_map($inside, $content['dirs'])];
+            $files   = [...$files, ...array_map($inside, $content['files'])];
+        }
+
+        return ['files' => $files, 'dirs' => $dirs, 'links' => $links, 'archives' => $archives, 'excluded' => $excluded, 'packages' => $packages];
+    }
+
+    /** @return string Motif du nom des archives de ce projet, « <projet>-<horodatage>.zip », restées inachevées comprises. */
+    private static function archivePattern(string $rootName): string { return '/^' . preg_quote($rootName, '/') . '-\d{8}-\d{6}\.zip(?:' . preg_quote(self::PARTIAL, '/') . ')?$/i'; }
+
+    /** @return list<string> Archives de ce projet déjà présentes là où va la nouvelle, ou qui portent son nom. */
+    private function previousArchives(string $archivePath, string $rootName): array
+    {
+        $dir   = \dirname($archivePath);
+        $names = array_filter(scandir($dir) ?: [], static fn (string $name): bool => basename($archivePath) === $name || 1 === preg_match(self::archivePattern($rootName), $name));
+
+        return array_values(array_filter(array_map(static fn (string $name): string => "{$dir}/{$name}", $names), is_file(...)));
+    }
+
+    /**
+     * Dit ce que sont devenus les paquets installés depuis un dossier de ce poste, et lesquels resteraient en prod dans leur ancienne version.
+     *
+     * @param list<string> $linked Paquets qui n'étaient qu'un lien dans vendor/.
+     *
+     * @throws DeploymentException
+     */
+    private function reportPathPackages(string $root, array $linked): void
+    {
+        if ([] !== $linked) {
+            $this->io->map(['Paquets liés, leurs fichiers sont dans l’archive' => implode(', ', array_map(static fn (string $path): string => substr($path, \strlen('vendor/')), $linked))]);
+        }
+
+        $changes = PathPackages::changes($this->runner, $root);
+        $changed = implode(' ', array_keys($changes, true, true));
+        if ('' !== $changed) {
+            $this->io->warning(
+                "Paquets installés depuis un dossier de ce poste, et changés depuis : {$changed}\n"
+                . "La prod ne remplace vendor/ que si composer.lock a changé : elle garderait leur ancienne version.\n"
+                . "Commitez-les, lancez « composer update {$changed} », puis refaites l'archive.",
+            );
+        }
+        $unknown = implode(' ', array_keys($changes, null, true));
+        if ('' !== $unknown) {
+            $this->io->note("Paquets installés depuis un dossier sans git : {$unknown}\nS'ils ont changé, composer.lock ne le dit pas, et la prod garderait leur ancienne version.");
+        }
     }
 
     /**

@@ -19,6 +19,7 @@ use Clchevrin\ProdMergit\Model\ConflictSide;
 use Clchevrin\ProdMergit\Model\Delivery;
 use Clchevrin\ProdMergit\Model\Resolution;
 use Clchevrin\ProdMergit\Service\DeliveryBuilder;
+use Clchevrin\ProdMergit\Service\ConflictInspector;
 use Clchevrin\ProdMergit\Service\GitRunner;
 use Clchevrin\ProdMergit\Service\ProdMerger;
 use Clchevrin\ProdMergit\Service\SnapshotWriter;
@@ -320,6 +321,32 @@ final class ProdMergerTest extends GitWorkspaceTestCase
         self::assertFalse($merger->mergeInProgress($dir));
         self::assertSame("arbitré\n", $this->git(['show', 'HEAD:partage.txt'], $dir)->getOutput());
         self::assertSame('?? public/', $this->gitOutput(['status', '--porcelain'], $dir), 'Le PDF partira au prochain Delta prod, pas avec ce déploiement.');
+    }
+
+    public function testAChosenNameCanStillBeAbandoned(): void
+    {
+        // Image renommée et remplacée des deux côtés : sous le nom choisi, il reste à choisir la version, ou à tout abandonner.
+        $prod = $this->conflictingMerge(
+            ['logo.png' => "\x89PNG\x00" . str_repeat('base', 50)],
+            ['logo.png' => null, 'marque.png' => "\x89PNG\x00" . str_repeat('base', 50) . 'prod'],
+            ['logo.png' => null, 'enseigne.png' => "\x89PNG\x00" . str_repeat('base', 50) . 'dév'],
+        );
+        $git      = new GitRunner();
+        $merger   = new ProdMerger($git);
+        $conflict = (new ConflictInspector($git))->inspect($prod)->renames[0];
+
+        $merger->settleRename($prod, $conflict, Resolution::TakeDev);
+
+        $report = (new ConflictInspector($git))->inspect($prod);
+        self::assertSame(['enseigne.png'], $report->binaries);
+        self::assertFileDoesNotExist($prod . '/marque.png');
+
+        $merger->abort($prod);
+
+        self::assertSame('marque.png', trim($this->git(['ls-files'], $prod)->getOutput()));
+        self::assertStringEndsWith('prod', (string) file_get_contents($prod . '/marque.png'));
+        self::assertFileDoesNotExist($prod . '/enseigne.png');
+        self::assertSame('', trim($this->git(['status', '--porcelain'], $prod)->getOutput()));
     }
 
     public function testAbortBringsTheProdBackToItsStateBeforeTheMerge(): void

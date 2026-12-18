@@ -60,6 +60,30 @@ final class MergitContext
     public function targetIsProject(): bool { return self::comparable($this->targetDir()) === self::comparable($this->projectDir); }
 
     /**
+     * Cherche deux dossiers placés l'un dans l'autre.
+     *
+     * Cas concret : le relais est dans la prod. Chaque « Delta prod » commiterait le relais, qui contient déjà les livraisons précédentes : le
+     * dépôt grossirait à chaque livraison, et le site servirait peut-être son contenu.
+     *
+     * @param array<string, string|null> $dirs Rôle (« relais », « prod »…) => chemin ; null s'il n'est pas renseigné.
+     *
+     * @return string|null Explication à afficher ; null s'ils sont séparés.
+     */
+    public static function overlap(array $dirs): ?string
+    {
+        foreach ($dirs as $role => $dir) {
+            foreach ($dirs as $around => $other) {
+                if ($role !== $around && null !== $dir && null !== $other && str_starts_with(self::comparable($dir), self::comparable($other) . '/')) {
+                    return "Un dossier est dans l'autre :\n - {$role} : {$dir}\n - {$around} : {$other}\n"
+                        . "Le relais, la prod et le dossier décompressé doivent être séparés : mergit prendrait les fichiers de l'un pour ceux de l'autre.";
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Nom du remote qui, dans B comme dans la prod, pointe vers le relais.
      *
      * Premier candidat non vide une fois réduit à [a-z0-9] : dernier segment de MERGIT_RELAY_DIR,
@@ -99,10 +123,16 @@ final class MergitContext
         return \is_string($name) ? $name : null;
     }
 
-    /** Forme comparable d'un chemin : résolu s'il existe, « / » partout, sans casse sous Windows. */
+    /** Forme comparable d'un chemin : résolu, par son plus proche parent s'il n'existe pas encore, « / » partout, sans casse sous Windows. */
     private static function comparable(string $path): string
     {
-        $path = str_replace('\\', '/', realpath($path) ?: $path);
+        $path    = str_replace('\\', '/', $path);
+        $missing = '';
+        while (false === realpath($path) && \dirname($path) !== $path) {
+            $missing = '/' . basename($path) . $missing;
+            $path    = \dirname($path);
+        }
+        $path = rtrim(str_replace('\\', '/', realpath($path) ?: $path), '/') . $missing;
 
         return '\\' === \DIRECTORY_SEPARATOR ? strtolower($path) : $path;
     }

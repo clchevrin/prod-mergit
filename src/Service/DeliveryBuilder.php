@@ -34,6 +34,9 @@ final class DeliveryBuilder
     /** Référence du relais qui porte la livraison le temps de la simulation. */
     public const PREVIEW_REF = 'refs/mergit/apercu';
 
+    /** Début du titre d'une livraison, qui la distingue des commits faits dans la prod. */
+    public const SUBJECT = 'Livraison ';
+
     /** Trailer qui consigne, dans chaque livraison, le HEAD de dév dont l'archive est issue. */
     public const SOURCE_TRAILER = 'Source-HEAD';
 
@@ -209,31 +212,44 @@ final class DeliveryBuilder
     }
 
     /**
+     * @return string Contenu de B, tel qu'il serait livré (arbre git, .gitignore respecté).
+     *
+     * @throws DeploymentException
+     */
+    public function inventory(string $sourceDir): string { return $this->snapshot->tree($sourceDir); }
+
+    /**
      * Construit le commit de livraison à côté de B, ancré sur la dernière livraison.
      *
      * @param string $sourceDir Dépôt de B.
      * @param string|null $relayTip Dernière livraison, null pour la première.
      * @param string|null $message Message de l'option -m.
+     * @param string|null $tree Contenu de B, s'il a déjà été relevé ({@see self::inventory()}).
+     * @param list<string> $without Fichiers à laisser de côté : la prod garde les siens.
+     * @param list<string> $keptLines Lignes du .gitignore qui les protègent, à retenir en prod au moment de la fusion.
      *
      * @return Delivery Livraison ; le sommet du relais lui-même si le dossier n'apporte rien de nouveau.
      *
      * @throws DeploymentException
      */
-    public function build(string $sourceDir, ?string $relayTip, ?string $message): Delivery
+    public function build(string $sourceDir, ?string $relayTip, ?string $message, ?string $tree = null, array $without = [], array $keptLines = []): Delivery
     {
         $head = $this->head($sourceDir);
-        $tree = $this->snapshot->tree($sourceDir);
+        $tree = $tree ?? $this->inventory($sourceDir);
+        if ([] !== $without) {
+            $tree = $this->snapshot->compose($sourceDir, $tree, $without);
+        }
 
         // Dossier identique à la dernière livraison : rien à commiter, on relivre celle-ci telle quelle.
         $lastTree = null === $relayTip ? null : $this->git->mustRun(['rev-parse', "{$relayTip}^{tree}"], $sourceDir, 'Lecture de la dernière livraison impossible.');
         if (null !== $relayTip && $tree === $lastTree) {
-            return new Delivery($relayTip, $relayTip, $head);
+            return new Delivery($relayTip, $relayTip, $head, $keptLines);
         }
 
-        $subject  = 'Livraison ' . date('Y-m-d H:i') . (null === $message || '' === trim($message) ? '' : ' — ' . trim($message));
+        $subject  = self::SUBJECT . date('Y-m-d H:i') . (null === $message || '' === trim($message) ? '' : ' — ' . trim($message));
         $trailers = null === $head ? [] : [self::SOURCE_TRAILER => $head];
 
-        return new Delivery($this->snapshot->commit($sourceDir, $tree, $relayTip, $subject, $trailers), $relayTip, $head);
+        return new Delivery($this->snapshot->commit($sourceDir, $tree, $relayTip, $subject, $trailers), $relayTip, $head, $keptLines);
     }
 
     /**

@@ -19,6 +19,7 @@ namespace Clchevrin\ProdMergit\Command;
 
 use Clchevrin\ProdMergit\Console\MergitStyle;
 use Clchevrin\ProdMergit\Exception\DeploymentException;
+use Clchevrin\ProdMergit\Exception\GitUnavailableException;
 use Clchevrin\ProdMergit\Model\Dependency;
 use Clchevrin\ProdMergit\Model\DependencyPlan;
 use Clchevrin\ProdMergit\Service\ConfigWriter;
@@ -125,6 +126,27 @@ abstract class AbstractGitCommand extends Command
 
             return $this->io->confirm('Autoriser git à travailler dans ce dossier avec votre compte ?');
         });
+    }
+
+    /**
+     * Contrôle git et annonce sa version.
+     *
+     * @param bool $relay True si la commande passe par le relais ({@see GitRunner::ensureSupported()}).
+     *
+     * @return bool False si git ne convient pas : l'erreur est affichée, la commande doit s'arrêter.
+     */
+    protected function checkGit(GitRunner $git, bool $relay = false): bool
+    {
+        try {
+            $version = $git->ensureSupported($relay);
+        } catch (GitUnavailableException $e) {
+            $this->io->error($e->getMessage());
+
+            return false;
+        }
+        GitRunner::covers($version) ? $this->io->ok("git {$version}") : $this->io->warn("git {$version} : cette version de mergit couvre git " . GitRunner::COVERED);
+
+        return true;
     }
 
     /** Note dans le journal un détail qui n'a pas sa place à l'écran. Git, la console de la prod, l'affichage et les réponses y sont déjà. */

@@ -18,7 +18,6 @@ declare(strict_types=1);
 namespace Clchevrin\ProdMergit\Command;
 
 use Clchevrin\ProdMergit\Exception\DeploymentException;
-use Clchevrin\ProdMergit\Exception\GitUnavailableException;
 use Clchevrin\ProdMergit\Model\Dependency;
 use Clchevrin\ProdMergit\Model\SourceCheck;
 use Clchevrin\ProdMergit\Service\DeliveryBuilder;
@@ -87,11 +86,7 @@ final class GitCheckCommand extends AbstractGitCommand
         $this->problems = [];
 
         $this->io->stepTitle('Outils:');
-        try {
-            $this->io->ok('git ' . $this->runner->ensureSupported());
-        } catch (GitUnavailableException $e) {
-            $this->io->error($e->getMessage());
-
+        if (!$this->checkGit($this->runner, relay: true)) {
             return Command::FAILURE;
         }
         $this->io->ok('PHP ' . \PHP_VERSION . ' (' . \PHP_BINARY . ')');
@@ -145,7 +140,7 @@ final class GitCheckCommand extends AbstractGitCommand
     /**
      * Dossier de lancement et chemins du serveur, tels que lus dans le .env.local : une variable absente d'un projet à livrer bloque.
      *
-     * Seule leur présence est contrôlée ici ; ce qu'ils désignent l'est dans les sections « Relais » et « Prod ».
+     * Sont contrôlées ici leur présence, et leur séparation ; ce qu'ils désignent l'est dans les sections « Relais » et « Prod ».
      */
     private function checkEnvironment(bool $fromProd, bool $toProd): void
     {
@@ -165,6 +160,10 @@ final class GitCheckCommand extends AbstractGitCommand
                 "MERGIT_TARGET_DIR est absente : renseignez le chemin de la prod dans le .env.local du dossier décompressé.\n"
                 . 'Sur le poste de dév, c’est attendu : seul mergit:pack s’y lance, les chemins se renseignent sur le serveur.',
             );
+        }
+        $overlap = MergitContext::overlap(['relais' => $relay, 'prod' => $toProd ? $this->context->targetDir() : null, 'dossier décompressé' => $fromProd ? null : $this->context->projectDir()]);
+        if (null !== $overlap) {
+            $this->fail($overlap);
         }
     }
 

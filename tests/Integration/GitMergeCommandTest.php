@@ -25,6 +25,7 @@ use Clchevrin\ProdMergit\Service\MergeSimulator;
 use Clchevrin\ProdMergit\Service\MergitContext;
 use Clchevrin\ProdMergit\Service\MergitSettings;
 use Clchevrin\ProdMergit\Service\ProdConsole;
+use Clchevrin\ProdMergit\Service\ProdIgnore;
 use Clchevrin\ProdMergit\Service\ProdMerger;
 use Clchevrin\ProdMergit\Service\SnapshotWriter;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -84,6 +85,18 @@ final class GitMergeCommandTest extends GitWorkspaceTestCase
 
         self::assertSame(Command::FAILURE, $tester->getStatusCode());
         self::assertStringContainsString('MERGIT_TARGET_DIR', $tester->getDisplay());
+    }
+
+    public function testItStopsBeforeWritingWhenARelayIsInsideTheProd(): void
+    {
+        $this->writeFile($this->prod, 'index.php', "prod\n");
+        $this->setEnvironmentVariable('MERGIT_RELAY_DIR', $this->prod . '/relais');
+
+        $tester = $this->merge([], ['o', 'o']);
+
+        self::assertSame(Command::FAILURE, $tester->getStatusCode());
+        self::assertStringContainsString("Un dossier est dans l'autre", $tester->getDisplay());
+        self::assertSame(['index.php'], array_values(array_diff(scandir($this->prod) ?: [], ['.', '..'])));
     }
 
     public function testDryRunAndAbortDoNotMix(): void
@@ -242,6 +255,96 @@ final class GitMergeCommandTest extends GitWorkspaceTestCase
         self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
         self::assertFileDoesNotExist($this->prod . '/src/Obsolete.php');
         self::assertStringNotContainsString('src/Obsolete.php', $this->gitOutput(['ls-tree', '-r', '--name-only', 'HEAD'], $this->prod));
+    }
+
+    public function testAFileProtectedByTheProdIsKeptUnlessItsReplacementIsWanted(): void
+    {
+        // Prod en service, avec sa configuration hors de git ; en dév, le .gitignore a perdu les deux lignes qui la protègent.
+        $this->writeFile($this->source, '.gitignore', "/var/\n/.env.local\n/config/local/\n");
+        $this->commitAll($this->source, 'Configuration locale ignorée');
+        $this->promoteAndCloneProd();
+        $this->writeFile($this->prod, '.env.local', "APP_SECRET=prod\n");
+        $this->writeFile($this->prod, 'config/local/ldap.yaml', "hote: prod\n");
+        $this->writeFile($this->source, '.gitignore', "/var/\n");
+        $this->writeFile($this->source, '.env.local', "APP_SECRET=poste\n");
+        $this->writeFile($this->source, 'config/local/ldap.yaml', "hote: poste\n");
+        $this->writeFile($this->source, 'src/App.php', "v2\n");
+        $prod = fn (): array => [self::text($this->prod . '/.env.local'), self::text($this->prod . '/config/local/ldap.yaml')];
+
+        // Simulation : la question est annoncée, pas posée.
+        $dryRun = $this->merge();
+        self::assertSame(Command::SUCCESS, $dryRun->getStatusCode(), $dryRun->getDisplay());
+        self::assertStringContainsString('demandera s’il faut les remplacer', self::flat($dryRun));
+        self::assertStringNotContainsString('Les remplacer ? [o/N]', $dryRun->getDisplay());
+
+        // Réponse de « -n », puis Entrée : c'est non, la prod garde les siens et le reste est livré.
+        self::assertStringContainsString('Fusion non lancée', $this->merge([], [], interactive: false)->getDisplay());
+        self::assertFileDoesNotExist($this->prod . '/.mergit/gitignore', 'Fusion non lancée : rien n’est noté.');
+        $refused = $this->merge([], ['', 'o']);
+        self::assertSame(Command::SUCCESS, $refused->getStatusCode(), $refused->getDisplay());
+        self::assertStringContainsString(
+            'Lignes du .gitignore de la prod absentes de la livraison : * /.env.local * /config/local/ La livraison remplacerait ces fichiers, sans retour arrière possible : * .env.local * config/local/ldap.yaml Est-ce volontaire ? Les remplacer ? [o/N]',
+            self::flat($refused),
+        );
+        self::assertSame(["APP_SECRET=prod\n", "hote: prod\n"], $prod());
+        self::assertSame("v2\n", self::text($this->prod . '/src/App.php'));
+        self::assertSame("/var/\n", self::text($this->prod . '/.gitignore'));
+        self::assertSame('', $this->gitOutput(['log', '--all', '--oneline', '--', '.env.local', 'config/local'], $this->relay), 'Écartés, ils ne partent pas non plus sur le relais.');
+
+        // Livraison suivante, qui les a encore changés : la réponse est retenue, rien n'est redemandé.
+        $this->writeFile($this->source, '.env.local', "APP_SECRET=poste-2\n");
+        $this->writeFile($this->source, 'src/App.php', "v3\n");
+        $next = $this->merge([], ['o']);
+        self::assertSame(Command::SUCCESS, $next->getStatusCode(), $next->getDisplay());
+        self::assertStringContainsString('depuis un « non » précédent (.mergit/gitignore) : * .env.local * config/local/ldap.yaml', self::flat($next));
+        self::assertSame("v3\n", self::text($this->prod . '/src/App.php'));
+        self::assertSame(["APP_SECRET=prod\n", "hote: prod\n"], $prod());
+        self::assertSame('', $this->gitOutput(['status', '--porcelain'], $this->prod));
+        self::assertSame('', $this->gitOutput(['log', '--all', '--oneline', '--', '.env.local', 'config/local'], $this->prod), 'Les secrets du serveur n’entrent pas dans git.');
+
+        // Changement d'avis : le fichier supprimé du serveur, il n'y a plus rien à garder.
+        $this->filesystem->remove($this->prod . '/config/local/ldap.yaml');
+        $changed = $this->merge([], ['o']);
+        self::assertSame(Command::SUCCESS, $changed->getStatusCode(), $changed->getDisplay());
+        self::assertSame(["APP_SECRET=prod\n", "hote: poste\n"], $prod());
+    }
+
+    public function testAYesReplacesTheFileTheProdWasProtecting(): void
+    {
+        $this->writeFile($this->source, '.gitignore', "/config/local/\n");
+        $this->commitAll($this->source, 'Configuration locale ignorée');
+        $this->promoteAndCloneProd();
+        $this->writeFile($this->prod, 'config/local/ldap.yaml', "hote: prod\n");
+        $this->writeFile($this->source, '.gitignore', "/var/\n");
+        $this->writeFile($this->source, 'config/local/ldap.yaml', "hote: poste\n");
+
+        $tester = $this->merge([], ['o', 'o']);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertSame("hote: poste\n", self::text($this->prod . '/config/local/ldap.yaml'));
+        self::assertFileDoesNotExist($this->prod . '/.mergit/gitignore');
+
+        // Versionné désormais des deux côtés : plus aucune question, la fusion s'en occupe.
+        $this->writeFile($this->source, 'config/local/ldap.yaml', "hote: poste-2\n");
+        $next = $this->merge([], ['o']);
+        self::assertStringContainsString("aucun fichier de la prod n'est menacé", $next->getDisplay());
+        self::assertSame("hote: poste-2\n", self::text($this->prod . '/config/local/ldap.yaml'));
+    }
+
+    public function testALineRemovedFromTheGitignoreWithoutDangerIsOnlyShown(): void
+    {
+        $this->writeFile($this->source, '.gitignore', "/var/\n/files/\n");
+        $this->commitAll($this->source, 'Dépôts ignorés');
+        $this->promoteAndCloneProd();
+        $this->writeFile($this->prod, 'files/contrat.pdf', 'pdf');
+        $this->writeFile($this->source, '.gitignore', "/var/\n");
+
+        $tester = $this->merge([], ['o']);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertStringContainsString("1 ligne(s) absente(s) de la livraison, aucun fichier de la prod n'est menacé Lignes du .gitignore de la prod absentes de la livraison : * /files/", self::flat($tester));
+        self::assertStringNotContainsString('Est-ce volontaire', $tester->getDisplay());
+        self::assertFileExists($this->prod . '/files/contrat.pdf');
     }
 
     public function testWithoutAYesNothingIsApplied(): void
@@ -532,6 +635,7 @@ final class GitMergeCommandTest extends GitWorkspaceTestCase
             new DependencyStore($git, $settings),
             new ProdConsole($git),
             new IgnoreChecker($git),
+            new ProdIgnore($git),
             $settings,
         );
 
@@ -569,6 +673,9 @@ final class GitMergeCommandTest extends GitWorkspaceTestCase
 
     /** @return string Valeur d'un trailer du dernier commit de la prod. */
     private function trailer(string $key): string { return $this->gitOutput(['show', '--no-patch', "--format=%(trailers:key={$key},valueonly)", 'HEAD'], $this->prod); }
+
+    /** @return string Affichage sur une ligne : les blocs de SymfonyStyle coupent leurs messages à la largeur du terminal. */
+    private static function flat(CommandTester $tester): string { return (string) preg_replace('/[\s!]+/', ' ', $tester->getDisplay()); }
 
     /** Contenu d'un fichier, fins de ligne ramenées à « \n » (git peut les convertir à l'extraction sous Windows). */
     private static function text(string $path): string { return str_replace("\r\n", "\n", (string) file_get_contents($path)); }

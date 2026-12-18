@@ -79,6 +79,40 @@ final class SnapshotWriterTest extends GitWorkspaceTestCase
         self::assertStringContainsString('?? src/Ajout.php', $this->git(['status', '--porcelain'], $this->dir)->getOutput());
     }
 
+    public function testAChangeMadeInTheSecondOfACommitIsNotMissed(): void
+    {
+        // Même taille, même date que la version commitée : seul le contenu diffère, et git ne le relit que si l'index est aussi récent.
+        $this->git(['config', 'core.trustctime', 'false'], $this->dir);
+        $second = time() - 60;
+        touch($this->dir . '/src/App.php', $second);
+        $this->git(['update-index', '--refresh'], $this->dir);
+        touch($this->dir . '/.git/index', $second);
+        file_put_contents($this->dir . '/src/App.php', "v2\n");
+        touch($this->dir . '/src/App.php', $second);
+
+        self::assertSame('v2', $this->gitOutput(['show', $this->writer()->tree($this->dir) . ':src/App.php']));
+    }
+
+    public function testATreeIsComposedFromAnotherWithoutTouchingTheFolder(): void
+    {
+        // Noms qui désigneraient plusieurs fichiers s'ils étaient lus comme des motifs, accents compris.
+        $this->writeFile($this->dir, 'files/plan [1] été.pdf', "un\n");
+        $this->writeFile($this->dir, 'files/plan 1 été.pdf', "deux\n");
+        $old = $this->writer()->tree($this->dir);
+        $this->writeFile($this->dir, 'files/plan [1] été.pdf', "un, modifié\n");
+        $this->filesystem->remove($this->dir . '/src/App.php');
+        $this->writeFile($this->dir, 'src/Nouveau.php', "nouveau\n");
+        $new = $this->writer()->tree($this->dir);
+
+        $without = $this->writer()->compose($this->dir, $new, ['files/plan [1] été.pdf', 'absent.txt']);
+        $mixed   = $this->writer()->compose($this->dir, $old, ['files/plan [1] été.pdf', 'src/App.php', 'src/Nouveau.php'], $new);
+
+        self::assertSame(['.gitignore', 'files/plan 1 été.pdf', 'src/Nouveau.php'], $this->filesOf($without));
+        self::assertSame($new, $mixed, 'Pris dans l’autre arbre : modifié, retiré, ajouté.');
+        self::assertFileExists($this->dir . '/files/plan [1] été.pdf');
+        self::assertStringContainsString('?? src/Nouveau.php', $this->git(['status', '--porcelain'], $this->dir)->getOutput(), 'L’index du dépôt n’a pas bougé.');
+    }
+
     public function testTheCommitCarriesItsParentSubjectAndTrailers(): void
     {
         $parent = $this->head();

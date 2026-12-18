@@ -22,6 +22,7 @@ use Clchevrin\ProdMergit\Model\ConflictReport;
 use Clchevrin\ProdMergit\Model\DeletionConflict;
 use Clchevrin\ProdMergit\Model\MarkerConflict;
 use Clchevrin\ProdMergit\Model\ProdState;
+use Clchevrin\ProdMergit\Model\RenameConflict;
 use Clchevrin\ProdMergit\Model\Simulation;
 
 /**
@@ -81,13 +82,12 @@ final class MergeSimulator
 
         $this->git->setRemote($prodDir, $remote, $relayDir);
         $this->fetch($prodDir, $remote, $delivery);
-        $history = new ProdHistory($this->git);
-        $history->adoptIgnore($prodDir, $delivery);
+        (new ProdIgnore($this->git))->adopt($prodDir, $delivery);
 
         // L'état réel de la prod : HEAD s'il n'y a rien en attente, sinon un commit temporaire qui l'inclut. Sans HEAD
         // (.git disparu), ce commit repart si possible de la dernière livraison déployée.
         $head         = $this->head($prodDir);
-        $start        = null === $head ? $history->startingPoint($prodDir) : null;
+        $start        = null === $head ? (new ProdHistory($this->git))->startingPoint($prodDir) : null;
         $tree         = $this->snapshot->tree($prodDir);
         $localChanges = null !== $head && $tree !== $this->git->mustRun(['rev-parse', "{$head}^{tree}"], $prodDir, 'Lecture de la prod impossible.');
         $prod         = null !== $head && !$localChanges
@@ -207,6 +207,7 @@ final class MergeSimulator
             ...array_map(static fn (MarkerConflict $conflict): string => $conflict->path, $report->markers),
             ...array_map(static fn (DeletionConflict $conflict): string => $conflict->path, $report->deletions),
             ...$report->binaries,
+            ...array_merge(...array_map(static fn (RenameConflict $conflict): array => [$conflict->from, $conflict->inProd, $conflict->inDev], $report->renames)),
         ];
     }
 

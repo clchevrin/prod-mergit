@@ -113,6 +113,81 @@ final class GitAuditCommandTest extends GitWorkspaceTestCase
         self::assertSame("rapport v2\n", $this->git(['show', 'HEAD:src/Rapport.php'], $prod)->getOutput());
     }
 
+    public function testAForgottenClosingMarkerKeepsTheMergeOpen(): void
+    {
+        $prod = $this->conflictingMerge(['a.php' => "commun\n"], ['a.php' => "prod\n"], ['a.php' => "dév\n"]);
+        file_put_contents("{$prod}/a.php", "arbitré\n>>>>>>> livraison\n");
+
+        $tester = $this->audit($prod);
+
+        self::assertStringContainsString("{$prod}/a.php:2 — 1 bloc(s) à arbitrer", $tester->getDisplay());
+        self::assertTrue($this->inProgress($prod));
+    }
+
+    public function testAFileRenamedDifferentlyOnBothSidesKeepsTheChosenName(): void
+    {
+        // Même fichier renommé en prod et en dév, avec un changement de chaque côté : git dépose le contenu fusionné sous les deux noms.
+        $prod = $this->conflictingMerge(
+            ['src/Aide.php' => self::lines([])],
+            ['src/Aide.php' => null, 'src/Assistance.php' => self::lines([11 => 'ligne 11 prod'])],
+            ['src/Aide.php' => null, 'src/Guide.php' => self::lines([2 => 'ligne 2 dév'])],
+        );
+
+        $later = $this->audit($prod, ['']);
+        self::assertStringContainsString('src/Aide.php — renommé des deux côtés, src/Assistance.php en prod et src/Guide.php en dév : un nom à choisir', $later->getDisplay());
+        self::assertTrue($this->inProgress($prod));
+
+        $tester = $this->audit($prod, ['0']);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertStringContainsString('Fusion bouclée', $tester->getDisplay());
+        self::assertSame('src/Assistance.php', $this->gitOutput(['ls-tree', '-r', '--name-only', 'HEAD'], $prod));
+        self::assertSame(self::lines([2 => 'ligne 2 dév', 11 => 'ligne 11 prod']), str_replace("\r", '', $this->git(['show', 'HEAD:src/Assistance.php'], $prod)->getOutput()));
+        self::assertFileDoesNotExist("{$prod}/src/Guide.php");
+    }
+
+    public function testANameAlreadyChosenIsNotAskedAgain(): void
+    {
+        // Deux fichiers renommés des deux côtés : un nom choisi, l'autre laissé pour plus tard.
+        $other = str_replace('ligne', 'rang', self::lines([]));
+        $prod  = $this->conflictingMerge(
+            ['src/Aide.php' => self::lines([]), 'src/Menu.php' => $other],
+            ['src/Aide.php' => null, 'src/Assistance.php' => self::lines([]), 'src/Menu.php' => null, 'src/Barre.php' => $other],
+            ['src/Aide.php' => null, 'src/Guide.php' => self::lines([]), 'src/Menu.php' => null, 'src/Volet.php' => $other],
+        );
+        $this->audit($prod, ['1', '']);
+
+        $tester = $this->audit($prod, ['0']);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertStringContainsString('Fusion bouclée', $tester->getDisplay());
+        self::assertSame("src/Barre.php\nsrc/Guide.php", $this->gitOutput(['ls-tree', '-r', '--name-only', 'HEAD'], $prod));
+    }
+
+    public function testAChosenNameDoesNotHideTheMarkersOfItsContent(): void
+    {
+        // Renommé des deux côtés, et la même ligne changée des deux côtés : le nom choisi, il reste un bloc à arbitrer.
+        $content = static fn (string $line): string => "un\ndeux\ntrois\n{$line}\ncinq\nsix\nsept\nhuit\n";
+        $prod    = $this->conflictingMerge(
+            ['src/Aide.php' => $content('quatre')],
+            ['src/Aide.php' => null, 'src/Assistance.php' => $content('quatre prod')],
+            ['src/Aide.php' => null, 'src/Guide.php' => $content('quatre dév')],
+        );
+
+        $named = $this->audit($prod, ['1']);
+
+        self::assertStringContainsString("{$prod}/src/Guide.php:4 — 1 bloc(s) à arbitrer", $named->getDisplay());
+        self::assertTrue($this->inProgress($prod), 'Commité tel quel, le fichier partirait en prod avec ses marqueurs.');
+
+        file_put_contents("{$prod}/src/Guide.php", $content('quatre arbitré'));
+        $tester = $this->audit($prod);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertStringContainsString('Fusion bouclée', $tester->getDisplay());
+        self::assertSame('src/Guide.php', $this->gitOutput(['ls-tree', '-r', '--name-only', 'HEAD'], $prod));
+        self::assertStringContainsString('quatre arbitré', $this->git(['show', 'HEAD:src/Guide.php'], $prod)->getOutput());
+    }
+
     public function testLaterIsTheDefaultAndTheNonInteractiveAnswer(): void
     {
         $prod = $this->conflictingMerge(['src/Export.php' => "export\n"], ['src/Export.php' => "export corrigé en prod\n"], ['src/Export.php' => null]);
@@ -193,6 +268,9 @@ final class GitAuditCommandTest extends GitWorkspaceTestCase
     }
 
     private function inProgress(string $dir): bool { return $this->git(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], $dir)->isSuccessful(); }
+
+    /** @param array<int, string> $changes Lignes remplacées, parmi douze. */
+    private static function lines(array $changes): string { return implode('', array_map(static fn (int $n): string => ($changes[$n] ?? "ligne {$n}") . "\n", range(1, 12))); }
 
     /** @param list<string> $args */
     private function gitOutput(array $args, string $dir): string { return trim($this->git($args, $dir)->getOutput()); }

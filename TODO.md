@@ -238,6 +238,38 @@ Toutes respectent la verbosité (`-v` : commandes git exécutées ; `-vv` : leur
     un dossier sans dépôt est d'abord essayé avec un dépôt vide, aussitôt retiré (`tryFolder()`).
     En test, `GitWorkspaceTestCase::workFromAnotherAccount()` simule l'autre compte et remplace la
     configuration git du poste, qui n'est jamais modifiée.
+31. **Le `.gitignore` de la prod fait foi** (17/12). Cas concret : en dév, la ligne `/.env.local` disparaît ;
+    le `.env.local` du poste remplaçait celui du serveur, sans retour possible. `ProdIgnore::review()` cherche
+    les fichiers de la livraison que la prod ignore, qu'elle a sur le disque et n'a encore reçus d'aucune
+    livraison ; question seulement s'il y en a, sinon les lignes absentes sont affichées. « Non » (et `-n`) :
+    ils sont retirés de l'arbre livré (`SnapshotWriter::compose()`), donc jamais sur le relais ni dans git, et
+    les lignes sont notées dans `.mergit/gitignore`, qui survit à la suppression du `.git`. Aucun cas
+    particulier par nom de fichier ; un fichier que la dév ignore aussi (ajouté de force à git) est livré.
+32. **Rollback : seul le code revient** (17/12 ; complète 5 et 17). Cas concret : `files/contrat.pdf`, déposé dans
+    un dossier non ignoré, est commité par le « Delta prod » suivant ; deux rollbacks l'effaçaient. Un fichier
+    changé depuis la fusion annulée et qui n'est dans aucune livraison garde son état actuel
+    (`ProdRollback::serverFiles()`) ; de même un fichier que l'état visé ignore, ou recréé à la main. L'état
+    visé est composé avec eux (`compose()`), posé par `read-tree --reset -u`, puis la branche y revient : ces
+    fichiers ne quittent pas le disque. Pas d'après le `.gitignore` : il change d'une version à l'autre, la
+    liste des livraisons non. Un fichier livré puis modifié sur le serveur suit le code (le tag le garde).
+33. **Paquets en dépôt `path`** (17/12) : Composer les relie par une jonction sous Windows, que PHP voit « ni
+    dossier ni fichier » ; le paquet manquait dans l'archive, sans un mot. `pack` et l'archivage de `vendor/`
+    suivent le lien (`PathPackages`), sans `.git`, `vendor/` ni `node_modules/`. `pack` ne s'arrête pas, mais
+    signale un paquet changé depuis son installation : Composer note son dernier commit, sans `composer update`
+    la prod croit son `vendor/` à jour.
+34. **Marqueurs oubliés** (17/12) : seul `<<<<<<<` était cherché, un `>>>>>>>` oublié partait en prod ; à l'inverse,
+    un fichier qui en cite un bloquait l'audit pour toujours. `ConflictInspector` compare chaque ligne en forme
+    de marqueur aux versions d'origine du fichier : ne comptent que celles en trop.
+35. **`pack` remplace les archives précédentes** (17/12), toutes celles du dossier de destination : annoncées, puis
+    supprimées une fois la nouvelle complète et acceptée (écrite sous un nom provisoire, `.partiel`). Où qu'elles
+    soient dans le projet, elles n'entrent pas dans la nouvelle.
+36. **Versions couvertes** (17/12) : PHP 8.2 et plus, Symfony 7.4, git 2.38 à 2.x, en badges dans le README. Pas
+    de prise en charge de git 3 avant sa sortie ; `init`, `check` et `merge` s'arrêtent alors en nommant les versions
+    couvertes, au lieu de croire le relais abîmé.
+37. **Cas rares** (17/12). Fichier renommé sous deux noms en dév et en prod : l'audit ne pouvait plus se terminer ; il
+    fait choisir un nom, puis le fichier redevient un conflit ordinaire (`ProdMerger::settleRename()`). Relais,
+    prod et dossier décompressé placés l'un dans l'autre : refusés par `init`, `check` et `merge`
+    (`MergitContext::overlap()`).
 
 ## Déroulé cible de `mergit:merge` (lancé depuis B)
 
@@ -245,7 +277,7 @@ Toutes respectent la verbosité (`-v` : commandes git exécutées ; `-vv` : leur
    en prod (sinon renvoyer vers `audit` ou `merge --abort`).
 2. Préparation de B : `.git` (init sur `main` si absent), remote vers le relais, création
    du relais bare si absent (HEAD du bare sur `main`).
-3. Garde-fou `Source-HEAD`.
+3. Garde-fou `Source-HEAD`, puis fichiers que le `.gitignore` de la prod protège (point 31).
 4. Commit de livraison **construit à côté de B** (décision du 30/11, remplace le
    `reset --soft`) : index jetable copié de celui de B + `add -A` (`.gitignore` respecté,
    fichiers suivis de force conservés) + `write-tree` + `commit-tree` ancré sur le sommet
@@ -274,12 +306,14 @@ complète se fait avec `--dry-run`, avant la fusion.
 
 | Service | Rôle |
 |---|---|
-| `GitRunner` | exécution git (sans timeout), verbosité, contrôle de version ≥ 2.38 (extrait de `AbstractGitCommand`) |
+| `GitRunner` | exécution git (sans timeout), verbosité, contrôle de version, 2.38 à 2.x (extrait de `AbstractGitCommand`) |
 | `MergitContext` | chemin du relais, prod ciblée (`MERGIT_TARGET_DIR` ou dossier courant), nom du remote |
 | `SnapshotWriter` | photographie d'un dossier en commit (index jetable, `write-tree`, `commit-tree`), sans toucher à HEAD ni à l'index |
 | `DeliveryBuilder` | côté B : dépôt, relais, garde-fou `Source-HEAD`, commit de livraison, envoi sur `refs/mergit/apercu`, promotion sur `main` (lot 3) |
 | `MergeSimulator` | `merge-tree` + commit temporaire des modifs prod non commitées |
-| `ConflictInspector` | marqueurs (`chemin:ligne`), suppressions en conflit, binaires ; utilisé par `merge` et `audit` |
+| `ConflictInspector` | marqueurs (`chemin:ligne`), suppressions en conflit, binaires, renommages divergents ; utilisé par `merge` et `audit` |
+| `ProdIgnore` | fichiers que la prod protège, lignes qu'elle garde après un « non » (point 31) |
+| `PathPackages` | paquets Composer installés depuis un dossier du poste (point 33) |
 | `DependencyStore` | détection, hash, archive zip, restauration, mise en place par renommage, version manquante |
 
 ## Lots

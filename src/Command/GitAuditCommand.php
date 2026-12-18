@@ -18,7 +18,6 @@ declare(strict_types=1);
 namespace Clchevrin\ProdMergit\Command;
 
 use Clchevrin\ProdMergit\Exception\DeploymentException;
-use Clchevrin\ProdMergit\Exception\GitUnavailableException;
 use Clchevrin\ProdMergit\Model\ConflictSide;
 use Clchevrin\ProdMergit\Model\Resolution;
 use Clchevrin\ProdMergit\Service\ConflictInspector;
@@ -82,11 +81,7 @@ final class GitAuditCommand extends AbstractGitCommand
         $this->useGit($this->runner, $output);
         $this->io->title('Audit de la fusion en cours');
 
-        try {
-            $this->io->ok('git ' . $this->runner->ensureSupported());
-        } catch (GitUnavailableException $e) {
-            $this->io->error($e->getMessage());
-
+        if (!$this->checkGit($this->runner)) {
             return Command::FAILURE;
         }
 
@@ -131,17 +126,30 @@ final class GitAuditCommand extends AbstractGitCommand
         $report = $this->inspector->inspect($target);
 
         // --- Conflits sans marqueur : une question par fichier ------------------
+        foreach ($report->renames as $conflict) {
+            $this->settle(
+                $conflict->from,
+                '« ' . OutputFormatter::escape($conflict->from) . ' » a été renommé des deux côtés, sous deux noms :',
+                'garder ' . OutputFormatter::escape($conflict->inProd) . ', comme en prod',
+                'prendre ' . OutputFormatter::escape($conflict->inDev) . ', comme en dév',
+                fn (Resolution $choice) => $this->merger->settleRename($target, $conflict, $choice),
+            );
+        }
+        if ([] !== $report->renames) {
+            // Un nom choisi, le fichier devient un conflit comme un autre.
+            $report = $this->inspector->inspect($target);
+        }
         foreach ($report->deletions as $conflict) {
             $path = OutputFormatter::escape($conflict->path);
             [$question, $keepProd, $takeDev] = ConflictSide::Dev === $conflict->deletedIn
                 ? ["« {$path} » a été supprimé en dév, mais modifié en prod :", 'garder la version prod', 'le supprimer, comme en dév']
                 : ["« {$path} » a été supprimé en prod, mais modifié en dév :", 'le laisser supprimé, comme en prod', 'reprendre la version dév'];
 
-            $this->settle($target, $conflict->path, $question, $keepProd, $takeDev, $conflict->deletedIn);
+            $this->settle($conflict->path, $question, $keepProd, $takeDev, fn (Resolution $choice) => $this->merger->settle($target, $conflict->path, $choice, $conflict->deletedIn));
         }
         foreach ($report->binaries as $path) {
             $question = '« ' . OutputFormatter::escape($path) . ' » (binaire) a été modifié des deux côtés :';
-            $this->settle($target, $path, $question, 'garder la version prod', 'prendre la version dév');
+            $this->settle($path, $question, 'garder la version prod', 'prendre la version dév', fn (Resolution $choice) => $this->merger->settle($target, $path, $choice));
         }
         if ([] !== $report->deletions || [] !== $report->binaries) {
             $report = $this->inspector->inspect($target);
@@ -163,7 +171,7 @@ final class GitAuditCommand extends AbstractGitCommand
 
         // --- Plus rien n'attend : commit de déploiement ---------------------------
         if ([] !== $report->resolved) {
-            $this->io->stepTitle('Fichiers arbitrés à la main:');
+            $this->io->stepTitle('Fichiers arbitrés:');
             $this->io->shortListing(array_map(OutputFormatter::escape(...), $report->resolved));
         }
 
@@ -186,18 +194,12 @@ final class GitAuditCommand extends AbstractGitCommand
      *
      * @param string $keepProd Libellé du choix « garder ce qu'a la prod ».
      * @param string $takeDev Libellé du choix « prendre ce qu'apporte la livraison ».
-     * @param ConflictSide|null $deletedIn Côté qui a supprimé le fichier ; null pour un binaire.
+     * @param \Closure(Resolution): void $apply Applique la décision ; n'est pas appelée pour « plus tard ».
      *
      * @throws DeploymentException
      */
-    private function settle(
-        string $target,
-        string $path,
-        string $question,
-        string $keepProd,
-        string $takeDev,
-        ?ConflictSide $deletedIn = null,
-    ): void {
+    private function settle(string $path, string $question, string $keepProd, string $takeDev, \Closure $apply): void
+    {
         $choices = [$keepProd, $takeDev, self::LATER];
         $answer  = $this->io->choice($question, $choices, self::LATER);
         $choice  = match (array_search($answer, $choices, true)) {
@@ -206,8 +208,8 @@ final class GitAuditCommand extends AbstractGitCommand
             default => Resolution::Later,
         };
 
-        $this->merger->settle($target, $path, $choice, $deletedIn);
         if (Resolution::Later !== $choice) {
+            $apply($choice);
             $this->io->ok(OutputFormatter::escape($path) . ' : ' . (Resolution::KeepProd === $choice ? $keepProd : $takeDev));
         }
     }

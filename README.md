@@ -1,5 +1,9 @@
 # prod-mergit
 
+[![PHP 8.2 et plus](https://img.shields.io/badge/PHP-8.2%20et%20plus-777bb4)](#prérequis)
+[![Symfony 7.4](https://img.shields.io/badge/Symfony-7.4-000000)](#prérequis)
+[![git 2.38 à 2.x](https://img.shields.io/badge/git-2.38%20%C3%A0%202.x-f05032)](#prérequis)
+
 Déployer une application Symfony sur un serveur coupé du réseau, sans copier-coller à l'aveugle.
 
 Certaines productions n'ont ni SSH, ni accès Internet, ni chaîne d'intégration : le seul canal
@@ -31,7 +35,7 @@ Quatre emplacements interviennent :
       │                    │                          │ temporaire      │  changerait, conflits prévus
       │                    │                          │                 │
       │                    ├── mergit:merge ─────────▶ main ──────────▶│  fusion confirmée, puis
-      │                    │                          │                 │  dépendances, assets, cache
+      │                    │                          │                 │  dépendances, cache, assets
       │                    │                          │                 │
       │                    ├── mergit:audit ──────────┼────────────────▶│  si la fusion attend
       │                    │                          │                 │  des arbitrages ; aussi depuis D
@@ -74,10 +78,15 @@ aller-retour par le dépôt distant :
 ```json
 {
     "repositories": [
-        { "type": "path", "url": "../chemin/vers/prod-mergit", "options": { "symlink": true } }
+        { "type": "path", "url": "../chemin/vers/prod-mergit", "options": { "symlink": false } }
     ]
 }
 ```
+
+Après une modification du paquet, commitez-la, puis lancez `composer update` sur lui : la prod ne remplace
+`vendor/` que si `composer.lock` a changé, et c'est ce commit que Composer y note. `mergit:pack` le
+rappelle quand un paquet a changé depuis son installation. Avec `"symlink": true`, `vendor/` ne contient
+qu'un lien vers le dossier du paquet ; `mergit:pack` met ses fichiers dans l'archive.
 
 ### Activation du bundle
 
@@ -129,6 +138,9 @@ ces commandes s'arrêtent et disent quoi renseigner.
 Un relais correspond à **un projet** : `MERGIT_RELAY_DIR` désigne directement le dépôt bare. Pour
 deux projets, deux chemins.
 
+Le relais, la prod et le dossier décompressé sont trois dossiers **séparés** : placés l'un dans l'autre,
+mergit prendrait les fichiers de l'un pour ceux de l'autre. `init`, `check` et `merge` le refusent.
+
 #### Le `.gitignore` du projet
 
 Le projet n'a pas besoin d'être un dépôt git : `mergit:merge` crée lui-même le dépôt dans le
@@ -147,6 +159,30 @@ Le .gitignore du projet n'ignore pas vendor/.
 
 Le `.gitignore` du skeleton Symfony convient. Pour le reste (`var/`, `.env.local`…), mergit ne
 vérifie rien : c'est le choix du projet.
+
+#### Le `.gitignore` de la prod
+
+Dès qu'une prod existe, c'est **son** `.gitignore` qui dit quels fichiers lui appartiennent. Cas concret :
+en dév, la ligne `/.env.local` disparaît du `.gitignore`. Le `.env.local` du poste entre alors dans la
+livraison, et remplacerait celui du serveur. Git n'en garde aucune copie : `mergit:merge` demande donc
+avant.
+
+```
+Lignes du .gitignore de la prod absentes de la livraison :
+ * /.env.local
+La livraison remplacerait ces fichiers, sans retour arrière possible :
+ * .env.local
+ Est-ce volontaire ? Les remplacer ? [o/N]
+```
+
+- **Oui** : les fichiers de la livraison remplacent ceux de la prod, et sont désormais versionnés.
+- **Non** (et en `-n`) : la prod garde les siens, le reste est livré. La réponse est retenue dans
+  `.mergit/gitignore`, en prod : la question ne revient pas, et le rapport rappelle ce qui est gardé. Pour
+  changer d'avis, supprimez le fichier du serveur : la livraison suivante apportera le sien.
+
+Sans fichier en danger, les lignes absentes sont seulement affichées. Une nouvelle prod n'a rien à
+protéger : tout est copié. Un fichier que la dév ignore aussi, mais ajouté de force à git
+(`git add --force`), est livré sans question.
 
 #### Réglages du projet : `config/packages/prod_mergit.yaml`
 
@@ -179,11 +215,12 @@ du conteneur avec un message qui la désigne.
 
 ### Prérequis
 
-- PHP 8.1 ou supérieur, avec l'extension `zip` (archives de transfert et de dépendances) ;
-- Symfony 6.4 ou 7.x ;
-- **git 2.38 ou plus récent** sur le serveur (la simulation utilise `git merge-tree --write-tree`) ;
-  en dessous, chaque commande s'arrête d'emblée : « Exécution impossible : Git X détecté, 2.38
-  minimum requis ».
+- PHP 8.2 ou supérieur, avec l'extension `zip` (archives de transfert et de dépendances) ;
+- Symfony 7.4 ;
+- **git 2.38 à 2.x** sur le serveur. En dessous, la simulation n'existe pas (`git merge-tree
+  --write-tree`) et chaque commande s'arrête d'emblée. Au-delà, git 3 n'ouvrira plus le relais par son
+  seul chemin : `init`, `check` et `merge` s'arrêtent en le disant ; `audit`, `rollback` et `log`, qui ne
+  touchent que la prod, continuent. Une version de mergit pour git 3 suivra sa sortie.
 
 ## Déployer, pas à pas
 
@@ -196,7 +233,7 @@ php bin/console mergit:pack
 php bin/console mergit:init                          # si les chemins du serveur manquent
 php bin/console mergit:check                         # rien ne bloque ?
 php bin/console mergit:merge --dry-run               # ce que la fusion changerait
-php bin/console mergit:merge -m "Correctif contact"  # fusion, dépendances, assets, cache
+php bin/console mergit:merge -m "Correctif contact"  # fusion, dépendances, cache, assets
 php bin/console mergit:audit                         # seulement si des conflits attendent
 ```
 
@@ -246,16 +283,24 @@ php bin/console mergit:pack --no-config
 | `destination` (optionnel) | Dossier de sortie, ou chemin complet du `.zip`. Par défaut : la racine du projet. |
 | `--max-size` | Remplace `pack.max_size` pour ce lancement ; `0` lève la limite. Sans valeur : celle du YAML. |
 | `--exclude` | **S'ajoute** à `pack.exclude` (répétable). Sans valeur : ignorée. |
+| `--no-config` | Ignore le YAML : seules les options comptent. |
 
 Rien de renseigné (ni option, ni YAML) : pas de limite de taille, pas d'exclusion.
-| `--no-config` | Ignore le YAML : seules les options comptent. |
 
 L'archive contient le **dossier du projet lui-même** (`monprojet-20261208-153012.zip` →
 `monprojet/…`), et tout ce qu'il contient : le code, `vendor/`, `node_modules/` et `.git`. Le
 `.git` compte : c'est grâce à lui que la livraison vérifie que l'archive contient la dernière
 livraison (voir [À plusieurs sur le même relais](#à-plusieurs-sur-le-même-relais)). Sont laissés
-de côté, et annoncés en fin d'exécution : les exclusions, les liens symboliques et les archives
-déjà produites.
+de côté, et annoncés en fin d'exécution : les exclusions, les liens et les archives déjà produites, où
+qu'elles soient dans le projet.
+
+**Archives précédentes.** Si la destination contient déjà des archives de ce projet, la commande les annonce
+(nom, taille, date), puis la nouvelle les remplace toutes. Elles ne sont supprimées qu'une fois celle-ci
+complète et acceptée. Pour en garder une, déplacez-la.
+
+**Paquets en dépôt `path`.** Un paquet qui n'est qu'un lien dans `vendor/` part avec ses fichiers, sans son
+`.git`, son `vendor/` ni son `node_modules/`. S'il a changé depuis son installation, la commande ne s'arrête
+pas, mais rappelle le `composer update` à lancer : sans lui, la prod garderait l'ancienne version.
 
 | Lancement (YAML : `var/cache`, `var/log`, `500M`) | Exclusions | Taille max |
 |---|---|---|
@@ -290,16 +335,16 @@ Le plus lourd, une fois compressé:
 
 Passe tout en revue **sans rien écrire** d'autre que son journal (ni fetch, ni init, ni remote) :
 
-- git ≥ 2.38, PHP, extension zip ;
-- depuis B : `MERGIT_RELAY_DIR` renseignée, relais valide (ou absent : il sera créé), dernière
+- git (2.38 à 2.x), PHP, extension zip ;
+- depuis B : `MERGIT_RELAY_DIR` renseignée, dossiers séparés, relais valide (ou absent : il sera créé), dernière
   livraison, dépendances ignorées par le `.gitignore`, historique de l'archive (un projet sans git
   est normal), garde-fou `Source-HEAD` ;
 - la production : nouvelle, en service sans historique, ou versionnée (dernier commit), fusion en
   attente, modifications non commitées, remote aligné ;
 - les dépendances (à jour, copie à venir, version introuvable), les archives, `bin/console`.
 
-Elle sort en échec s'il reste un point **bloquant** (relais invalide, archive périmée, fusion en
-attente, dossier d'un autre compte…), ce qui la rend utilisable dans un script ; les points
+Elle sort en échec s'il reste un point **bloquant** (relais invalide ou placé dans la prod, archive
+périmée, fusion en attente, dossier d'un autre compte…), ce qui la rend utilisable dans un script ; les points
 d'attention n'empêchent pas de déployer.
 
 Lancée sur le poste de dév, elle contrôle le projet (`.gitignore`, exclusions de `pack`) et
@@ -322,12 +367,14 @@ php bin/console mergit:merge --abort
 
 Déroulé :
 
-1. **Contrôles** : git, variables, B différent de la prod, aucune fusion en attente en prod,
-   dépendances ignorées par le `.gitignore` de B.
+1. **Contrôles** : git, variables, dossiers séparés, aucune fusion en attente en prod, dépendances
+   ignorées par le `.gitignore` de B.
 2. **Préparation** de B (`.git` créé s'il manque) et du relais (créé s'il manque).
 3. **Garde-fou** : l'archive doit contenir la dernière livraison.
-4. **Livraison** : un commit construit *à côté* de B (ni HEAD ni index ne bougent), déposé sur une
-   référence temporaire du relais. `main` n'est pas touché à ce stade.
+4. **Livraison** : d'abord la question sur les fichiers que la prod protège, s'il y en a en danger
+   (voir [Le `.gitignore` de la prod](#le-gitignore-de-la-prod)). Puis un commit construit *à côté* de B
+   (ni HEAD ni index ne bougent), déposé sur une référence temporaire du relais. `main` n'est pas touché
+   à ce stade.
 5. **Simulation** dans la prod (`git merge-tree`) et **rapport** : nature de la prod, ajouts,
    modifications, renommages, **suppressions**, **conflits prévus**. `--dry-run` s'arrête là.
 6. `Lancer la fusion dans <prod> ? [o/N]`, puis `Appliquer les N suppression(s) ? [o/N]`.
@@ -427,15 +474,20 @@ Une exception : si un marqueur casse le démarrage de `bin/console` dans la prod
 alors depuis B, dont le code n'a pas de marqueurs. Depuis la prod, c'est aussi la version de
 mergit installée en prod qui tourne, pas celle de la livraison.
 
-- **Marqueurs** `<<<<<<<` : à arbitrer dans les fichiers, désignés par `chemin absolu:ligne`.
-- **Fichier supprimé d'un côté, modifié de l'autre**, et **binaire modifié des deux côtés** :
-  aucune marque dans le fichier, donc une question par fichier.
+- **Marqueurs** `<<<<<<<`, `=======` et `>>>>>>>` : à arbitrer dans les fichiers, désignés par `chemin
+  absolu:ligne`. Un seul oublié suffit pour que la fusion reste ouverte. Une page d'aide ou un test qui
+  en cite n'est pas pris pour un conflit : mergit compare avec les versions d'origine du fichier.
+- **Autres conflits** : aucune marque dans le fichier, donc une question par fichier.
 
 | Conflit | Choix |
 |---|---|
 | supprimé en dév, modifié en prod | garder la version prod · le supprimer, comme en dév · plus tard |
 | supprimé en prod, modifié en dév | le laisser supprimé, comme en prod · reprendre la version dév · plus tard |
 | binaire modifié des deux côtés | garder la version prod · prendre la version dév · plus tard |
+| renommé des deux côtés, sous deux noms | garder le nom de la prod · prendre le nom de la dév · plus tard |
+
+Sous le nom choisi, git a déjà réuni les changements des deux côtés ; s'ils touchent la même ligne, il
+reste des marqueurs à arbitrer.
 
 « plus tard » est la réponse par défaut, et celle de `-n`. Tant que quelque chose attend,
 l'audit liste ce qui reste ; on le relance après chaque série d'arbitrages.
@@ -457,26 +509,45 @@ php bin/console mergit:rollback
 php bin/console mergit:rollback --annuler
 ```
 
-1. L'état visé est le premier parent de la dernière fusion ; ce qui sera quitté est listé. Si
-   l'archive d'une dépendance a été supprimée à la main : choix entre **annuler le rollback** (par
-   défaut, et en `-n`) et **ramener le code en gardant les dépendances actuelles**.
-2. Après confirmation, les fichiers suivis modifiés sur le serveur sont commités (`Delta prod`).
+1. L'état visé est le premier parent de la dernière fusion ; ce qui sera quitté est listé, puis la
+   confirmation demandée. Si l'archive d'une dépendance a été supprimée à la main : choix entre
+   **annuler le rollback** (par défaut) et **ramener le code en gardant les dépendances actuelles**.
+2. Les fichiers suivis modifiés sur le serveur sont commités (`Delta prod`).
 3. Les dépendances reviennent à la version qu'attend le code visé, depuis leurs archives. Elles
    passent avant le code : si le site garde un fichier de `vendor/` ouvert, la commande s'arrête
    sans avoir touché au code. Arrêtez le pool IIS de l'application, puis relancez-la.
-4. Un tag `avant-rollback-AAAAMMJJ-HHMMSS` garde l'état quitté, puis `reset --hard`. Les fichiers
-   non suivis ou ignorés (documents déposés, `var/`) ne sont pas touchés.
+4. Un tag `avant-rollback-AAAAMMJJ-HHMMSS` garde l'état quitté, puis le code revient à l'état visé.
 5. `cache:clear` et `asset-map:compile` sont proposés. Les commandes `post_deploy` ne le sont
    pas : **un rollback ramène le code, pas la base de données**. Après une migration Doctrine, le
    schéma reste dans son nouvel état ; c'est à vous de décider s'il faut la défaire
    (`doctrine:migrations:migrate prev`), avant le rollback, tant que le code qui la connaît est
    encore en place.
 
-`--annuler` revient sur le dernier rollback (au tag `avant-rollback-…`), en posant à son tour un
-tag `avant-annulation-…`. Rien n'est jamais perdu : chaque état quitté reste dans un tag.
+**Seul le code revient en arrière.** Ce que le serveur a produit garde son état actuel, dans un dossier
+ignoré par git ou non : un document déposé, remplacé ou supprimé par un agent depuis le déploiement reste
+tel quel. mergit les reconnaît à ce qu'ils ne sont dans aucune livraison, et les liste :
 
-Pourquoi `reset` et pas `git revert` : une fusion annulée par revert reste « déjà fusionnée »,
-et la livraison suivante ne réappliquerait pas son contenu.
+```
+Fichiers du serveur, laissés en place:
+ * files/contrat.pdf
+ * files/planning.pdf
+```
+
+| Fichier | Après le retour arrière |
+|---|---|
+| apporté par une livraison | revient avec le code, même s'il a été corrigé sur le serveur (le tag garde la correction) |
+| jamais livré (document déposé, correctif fait en prod dans un nouveau fichier) | ne bouge pas |
+| que le `.gitignore` de l'état visé ignore | ne bouge pas |
+| retiré du projet, puis recréé à la main sur le serveur | garde la version du serveur |
+
+Si des agents modifient des fichiers livrés, ajoutez leur dossier au `.gitignore`.
+
+`--annuler` revient sur le dernier rollback (au tag `avant-rollback-…`), en posant à son tour un
+tag `avant-annulation-…`. Les documents changés entre-temps restent à jour. Rien n'est jamais perdu :
+chaque état quitté reste dans un tag.
+
+Pourquoi pas `git revert` : une fusion annulée par revert reste « déjà fusionnée », et la livraison
+suivante ne réappliquerait pas son contenu.
 
 ### `mergit:log` — dossier décompressé ou production
 
@@ -552,7 +623,8 @@ La prod, le relais et le dossier décompressé ont chacun leur question, s'ils s
   `avant-rollback-…` et `avant-annulation-…`, le remote vers le relais, la marque `mergit.prod`
   dans la configuration locale ;
 - dans `.mergit/` : la dernière livraison déployée et une copie des livraisons, pour reconstruire un
-  historique perdu ;
+  historique perdu ; dans `.mergit/gitignore`, les lignes que la prod garde après un « non » (voir
+  [Le `.gitignore` de la prod](#le-gitignore-de-la-prod)) ;
 - dans `.mergit/deps/` : les archives des dépendances et le registre `installed.json`.
   `.mergit/` est exclu de git (`.git/info/exclude`) : un `Delta prod` n'embarque jamais
   d'archives. Une archive peut être supprimée à la main, ou par `dependencies.keep` : la version
@@ -585,7 +657,7 @@ l'annonce dans son rapport.
 | `.git` de la prod | l'historique repart de la dernière livraison, notée dans `.mergit/` |
 | relais (supprimé ou vidé) | recréé, la dernière livraison est reprise de la prod |
 | relais **et** `.git` de la prod | les deux sont refaits depuis la copie `.mergit/livraison.bundle` |
-| relais, `.git` **et** `.mergit/` de la prod | l'historique repart de zéro : ce qui diffère est en conflit, rien n'est écrasé |
+| `.git` **et** `.mergit/` de la prod | l'historique repart de zéro, même si le relais est là : ce qui diffère est en conflit, ce qui a été supprimé en dév reste en prod, rien n'est écrasé |
 | `.git` du dossier décompressé | recréé |
 | un fichier du projet, effacé en prod | listé dans « Absents de la prod », une question propose de le remettre |
 | `vendor/` (supprimé ou vidé), archive abîmée | la copie est proposée, l'archive refaite |

@@ -86,6 +86,25 @@ final class DependencyStoreTest extends GitWorkspaceTestCase
         self::assertSame([], glob($this->prod . '/.mergit/tmp/*') ?: [], 'Aucun dossier de travail ne doit rester.');
     }
 
+    public function testAPackageLinkedInVendorReachesTheProdWithItsFiles(): void
+    {
+        // Livraison lancée depuis le projet de dév lui-même : son vendor/ ne contient qu'un lien vers un paquet développé à côté.
+        $package = $this->workspace . '/outil';
+        $this->writeFile($package, 'composer.json', "{}\n");
+        $this->writeFile($package, 'src/Outil.php', "<?php // outil\n");
+        $this->writeFile($package, '.git/HEAD', "ref: refs/heads/main\n");
+        $this->writeFile($this->source, 'composer.lock', self::lock('v1'));
+        $this->writeFile($this->source, 'vendor/autoload.php', "<?php // v1\n");
+        $this->linkFolder($package, $this->source . '/vendor/acme/outil');
+        $store = $this->store();
+
+        $store->install($this->prod, $store->plan($this->prod, 'HEAD', $this->source)[0]);
+
+        self::assertSame("<?php // outil\n", file_get_contents($this->prod . '/vendor/acme/outil/src/Outil.php'));
+        self::assertSame('dir', filetype($this->prod . '/vendor/acme/outil'));
+        self::assertDirectoryDoesNotExist($this->prod . '/vendor/acme/outil/.git');
+    }
+
     public function testAFolderUnknownToTheRegistryIsKeptForTheRollback(): void
     {
         // Prod en service dont vendor/ a été copié avant la v1 : le registre ne le connaît pas.

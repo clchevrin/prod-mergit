@@ -19,6 +19,7 @@ namespace Clchevrin\ProdMergit\Service;
 
 use Clchevrin\ProdMergit\Exception\DeploymentException;
 use Clchevrin\ProdMergit\Model\ConflictSide;
+use Clchevrin\ProdMergit\Model\RenameConflict;
 use Clchevrin\ProdMergit\Model\Resolution;
 use Clchevrin\ProdMergit\Model\Simulation;
 
@@ -194,9 +195,8 @@ final class ProdMerger
      * Sans ce commit, git refuserait de fusionner par-dessus des modifications non commitées ; avec
      * lui, elles entrent dans l'historique et un rollback les retrouve.
      *
-     * @param bool $untracked False pour laisser de côté les fichiers non suivis. Cas concret : avant un
-     *                        rollback, un PDF déposé par un agent ne doit pas être commité, sinon le
-     *                        « reset --hard » qui suit l'effacerait du disque ; non suivi, il n'est pas touché.
+     * @param bool $untracked False pour laisser de côté les fichiers non suivis : avant un rollback, un PDF
+     *                        déposé par un agent n'a rien à voir avec le code qui revient en arrière.
      *
      * @return string|null Commit « Delta prod », null s'il n'y avait rien à commiter.
      *
@@ -328,6 +328,41 @@ final class ProdMerger
     }
 
     /**
+     * Arbitre un fichier renommé des deux côtés, sous deux noms : un seul est gardé, l'autre et l'ancien sont retirés.
+     *
+     * Git a déposé sous les deux noms le même contenu, déjà fusionné. Sous le nom gardé, le fichier redevient un conflit ordinaire, avec
+     * ses trois versions d'origine : s'il porte des marqueurs, il reste à les arbitrer ; indexé tel quel, il partirait en prod avec eux.
+     *
+     * @throws DeploymentException
+     */
+    public function settleRename(string $prodDir, RenameConflict $conflict, Resolution $choice): void
+    {
+        if (Resolution::Later === $choice) {
+            return;
+        }
+
+        [$kept, $dropped] = Resolution::KeepProd === $choice ? [$conflict->inProd, $conflict->inDev] : [$conflict->inDev, $conflict->inProd];
+        $failure          = "Arbitrage impossible : {$conflict->from}";
+        $versions         = [
+            $this->git->mustRun(['--literal-pathspecs', 'ls-files', '--stage', '-z', '--', $conflict->from], $prodDir, $failure),
+            $this->git->mustRun(['ls-tree', '-z', 'HEAD', '--', $conflict->inProd], $prodDir, $failure),
+            $this->git->mustRun(['ls-tree', '-z', 'MERGE_HEAD', '--', $conflict->inDev], $prodDir, $failure),
+        ];
+
+        // Première entrée : retire ce que l'index sait du fichier. Puis une par version : 1 = commune, 2 = prod, 3 = livraison.
+        $entries = '0 ' . str_repeat('0', 40) . "\t{$kept}\0";
+        foreach ($versions as $index => $version) {
+            if (1 !== preg_match('/^(\d{6}) (?:blob )?([0-9a-f]{40,64})/', $version, $match)) {
+                throw new DeploymentException($failure);
+            }
+            $entries .= "{$match[1]} {$match[2]} " . ($index + 1) . "\t{$kept}\0";
+        }
+
+        $this->git->mustRun(['--literal-pathspecs', 'rm', '--quiet', '--force', '--', $conflict->from, $dropped], $prodDir, $failure);
+        $this->git->mustRun(['update-index', '-z', '--index-info'], $prodDir, $failure, [], $entries);
+    }
+
+    /**
      * Boucle la fusion : indexe les fichiers arbitrés à la main, puis crée le commit de déploiement.
      *
      * Le message est celui de MERGE_MSG, préparé par {@see self::merge()}. Seuls les fichiers de la
@@ -335,7 +370,7 @@ final class ProdMerger
      * l'arbitrage ; avec un « add -A », il entrerait dans le commit de déploiement, et un rollback
      * (retour au premier parent) l'effacerait du disque. Laissé de côté, il partira au prochain Delta prod.
      *
-     * @param list<string> $resolved Fichiers débarrassés de leurs marqueurs, pas encore indexés.
+     * @param list<string> $resolved Fichiers où il ne reste rien à arbitrer, pas encore indexés.
      *
      * @return string Commit de déploiement.
      *

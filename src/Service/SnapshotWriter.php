@@ -28,7 +28,7 @@ use Clchevrin\ProdMergit\Exception\DeploymentException;
  * voir exactement la même archive ; si le premier avait déplacé HEAD, le second consignerait
  * un faux Source-HEAD et le garde-fou bloquerait à tort.
  *
- * Sert dans B (commit de livraison) et en prod (commit temporaire des modifications non commitées).
+ * Sert dans B (commit de livraison) et en prod (commit temporaire des modifications non commitées, état visé par un rollback).
  */
 final class SnapshotWriter
 {
@@ -50,16 +50,56 @@ final class SnapshotWriter
      */
     public function tree(string $repoDir): string
     {
-        $index = sys_get_temp_dir() . '/mergit-index-' . bin2hex(random_bytes(6));
-        $own   = $this->ownIndex($repoDir);
-        $env   = ['GIT_INDEX_FILE' => $index];
+        $own = $this->ownIndex($repoDir);
 
-        try {
+        return $this->build($repoDir, function (string $index, array $env) use ($repoDir, $own): void {
             if (null !== $own && !copy($own, $index)) {
                 throw new DeploymentException("Copie de l'index impossible vers le dossier temporaire : {$index}");
             }
-
+            // Git relit un fichier aussi récent que son index. Datée d'aujourd'hui, la copie ferait passer pour inchangé un fichier
+            // modifié dans la seconde qui a suivi un commit, sans changer de taille.
+            if (null !== $own) {
+                touch($index, (int) filemtime($own));
+            }
             $this->git->mustRun(['add', '-A'], $repoDir, "Inventaire du dossier impossible (git add -A) : {$repoDir}", $env);
+        });
+    }
+
+    /**
+     * Compose un arbre à partir d'un autre : le même, sauf pour ces chemins.
+     *
+     * @param string $tree Arbre ou commit de départ.
+     * @param non-empty-list<string> $paths Chemins à changer.
+     * @param string|null $from Arbre ou commit où les prendre ; un chemin qui n'y est pas est retiré. Null pour les retirer tous.
+     *
+     * @return string Identifiant de l'arbre.
+     *
+     * @throws DeploymentException
+     */
+    public function compose(string $repoDir, string $tree, array $paths, ?string $from = null): string
+    {
+        return $this->build($repoDir, function (string $index, array $env) use ($repoDir, $tree, $paths, $from): void {
+            $change  = null === $from ? ['rm', '--quiet', '--cached', '--force', '--ignore-unmatch'] : ['restore', '--staged', "--source={$from}"];
+            $failure = "Construction de l'arbre impossible (git {$change[0]}) : {$repoDir}";
+            $this->git->mustRun(['read-tree', $tree], $repoDir, $failure, $env);
+            $this->git->mustRun(['--literal-pathspecs', ...$change, '--pathspec-from-file=-', '--pathspec-file-nul'], $repoDir, $failure, $env, implode("\0", $paths));
+        });
+    }
+
+    /**
+     * Construit un arbre dans un index jetable, retiré quoi qu'il arrive.
+     *
+     * @param \Closure(string, array<string, string>): void $fill Remplit l'index : son chemin, et les variables qui le désignent à git.
+     *
+     * @throws DeploymentException
+     */
+    private function build(string $repoDir, \Closure $fill): string
+    {
+        $index = sys_get_temp_dir() . '/mergit-index-' . bin2hex(random_bytes(6));
+        $env   = ['GIT_INDEX_FILE' => $index];
+
+        try {
+            $fill($index, $env);
 
             return $this->git->mustRun(['write-tree'], $repoDir, "Construction de l'arbre impossible (git write-tree) : {$repoDir}", $env);
         } finally {

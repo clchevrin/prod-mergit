@@ -18,7 +18,6 @@ declare(strict_types=1);
 namespace Clchevrin\ProdMergit\Command;
 
 use Clchevrin\ProdMergit\Exception\DeploymentException;
-use Clchevrin\ProdMergit\Exception\GitUnavailableException;
 use Clchevrin\ProdMergit\Model\DependencyPlan;
 use Clchevrin\ProdMergit\Service\DependencyStore;
 use Clchevrin\ProdMergit\Service\GitRunner;
@@ -41,17 +40,17 @@ use Symfony\Component\Console\Output\OutputInterface;
  * Déroulé
  * -------
  *   1. État visé : premier parent de la dernière fusion (ou, avec « --annuler », le dernier tag
- *      « avant-rollback-… ») ; ce qui sera retiré est listé.
+ *      « avant-rollback-… ») ; ce qui sera retiré est listé, puis la confirmation demandée.
  *   2. Dépendances : chaque dossier doit revenir à la version qu'attend le code visé. Si une archive
  *      manque (supprimée à la main), choix : annuler le rollback, ou ramener le code en gardant les
- *      dépendances actuelles. Par défaut, et en mode non interactif (-n) : annuler.
- *   3. Confirmation. Les fichiers suivis modifiés sur le serveur sont d'abord commités (« Delta prod »).
+ *      dépendances actuelles. Par défaut : annuler.
+ *   3. Les fichiers suivis modifiés sur le serveur sont commités (« Delta prod »).
  *   4. Dépendances restaurées depuis leurs archives. Elles passent avant le code : si le site garde un fichier
  *      de vendor/ ouvert, la commande s'arrête sans avoir touché au code, et il suffit de la relancer.
- *   5. Un tag garde l'état quitté, puis « reset --hard » ramène la prod à l'état visé ; cache:clear et
- *      asset-map:compile sont ensuite proposés.
+ *   5. Un tag garde l'état quitté, puis la prod revient à l'état visé ; cache:clear et asset-map:compile
+ *      sont ensuite proposés.
  *
- * Les fichiers non suivis ou ignorés (uploads, var/) ne sont pas touchés.
+ * Seul le code revient en arrière : ce que le serveur a produit (documents déposés, var/) reste en place ({@see ProdRollback::resetTo()}).
  */
 #[AsCommand(
     name: 'mergit:rollback',
@@ -103,11 +102,7 @@ final class GitRollbackCommand extends AbstractGitCommand
         $this->useGit($this->runner, $output);
         $this->io->title($undo ? 'Annulation du dernier rollback' : "Retour à l'état d'avant le dernier déploiement");
 
-        try {
-            $this->io->ok('git ' . $this->runner->ensureSupported());
-        } catch (GitUnavailableException $e) {
-            $this->io->error($e->getMessage());
-
+        if (!$this->checkGit($this->runner)) {
             return Command::FAILURE;
         }
 
@@ -163,7 +158,7 @@ final class GitRollbackCommand extends AbstractGitCommand
         $target = $this->runner->mustRun(['rev-parse', "{$merge}^1"], $prod, "Lecture de l'état d'avant le déploiement impossible.");
         $this->io->map(['déploiement annulé' => $this->describe($merge, $prod), 'état visé         ' => $this->describe($target, $prod)]);
 
-        return $this->goTo($prod, $target, ProdRollback::TAG_PREFIX, "Revenir à l'état d'avant ce déploiement ?");
+        return $this->goTo($prod, $target, $merge, ProdRollback::TAG_PREFIX, "Revenir à l'état d'avant ce déploiement ?");
     }
 
     /** @throws DeploymentException */
@@ -184,17 +179,20 @@ final class GitRollbackCommand extends AbstractGitCommand
         }
         $this->io->map(['tag' => $tag, 'état visé' => $this->describe($target, $prod)]);
 
-        return $this->goTo($prod, $target, ProdRollback::UNDO_TAG_PREFIX, "Revenir à l'état d'avant le rollback (« {$tag} ») ?");
+        $since = trim($this->runner->run(['merge-base', $target, 'HEAD'], $prod)->getOutput());
+
+        return $this->goTo($prod, $target, '' === $since ? 'HEAD' : $since, ProdRollback::UNDO_TAG_PREFIX, "Revenir à l'état d'avant le rollback (« {$tag} ») ?");
     }
 
     /**
      * Étapes communes : ce qui sera retiré, confirmation, dépendances, retour du code, puis cache et assets.
      *
+     * @param string $since Commit depuis lequel tout changement a été fait sur le serveur.
      * @param string $tagPrefix Tag posé sur l'état quitté.
      *
      * @throws DeploymentException
      */
-    private function goTo(string $prod, string $target, string $tagPrefix, string $question): int
+    private function goTo(string $prod, string $target, string $since, string $tagPrefix, string $question): int
     {
         $removed = array_values(array_filter(explode("\n", $this->runner->mustRun(
             ['log', '--first-parent', '--format=%h %s', "{$target}..HEAD"],
@@ -237,17 +235,21 @@ final class GitRollbackCommand extends AbstractGitCommand
             static fn (?string $sha): string => null === $sha ? 'aucune' : 'commitées (« Delta prod » ' . substr($sha, 0, 7) . ')',
         );
         $this->restoreDependencies($prod, $target, $before, ProdRollback::TAG_PREFIX === $tagPrefix ? '« mergit:rollback »' : '« mergit:rollback --annuler »');
-        $tag = $this->io->step(
+        ['tag' => $tag, 'kept' => $kept] = $this->io->step(
             'Retour arrière:',
-            fn (): string => $this->rollback->resetTo($prod, $target, $tagPrefix),
-            static fn (string $tag): string => "tag « {$tag} » posé sur l'état quitté, prod ramenée à " . substr($target, 0, 7),
+            fn (): array => $this->rollback->resetTo($prod, $target, $tagPrefix, $since),
+            static fn (array $done): string => "tag « {$done['tag']} » posé sur l'état quitté, prod ramenée à " . substr($target, 0, 7),
         );
+        if ([] !== $kept) {
+            $this->io->stepTitle('Fichiers du serveur, laissés en place:');
+            $this->io->shortListing(array_map(static fn (string $path): string => OutputFormatter::escape($path) . (file_exists("{$prod}/{$path}") ? '' : ' (supprimé)'), $kept));
+        }
 
         $failed = $this->offerAssetsAndCache($this->console, $prod, $before);
         $status = $this->conclude($this->console, $prod, "Prod ramenée à l'état visé. L'état quitté est gardé par le tag « {$tag} ».", $failed);
         $this->io->writeln(ProdRollback::TAG_PREFIX === $tagPrefix
             ? 'Pour revenir sur ce rollback : <comment>php bin/console mergit:rollback --annuler</comment>'
-            : "Pour revenir sur cette annulation : <comment>git reset --hard {$tag}</comment> dans la prod.");
+            : 'Pour revenir sur cette annulation : <comment>php bin/console mergit:rollback</comment>');
         $this->io->newLine();
 
         return $status;

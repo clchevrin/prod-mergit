@@ -29,11 +29,13 @@ final class Delivery
      * @param string      $sha        Commit livré.
      * @param string|null $parent     Sommet du relais sur lequel il est ancré ; null pour la toute première livraison.
      * @param string|null $sourceHead HEAD de B consigné dans le trailer Source-HEAD ; null si B n'a pas d'historique.
+     * @param list<string> $keptLines  Lignes du .gitignore que la prod garde : les fichiers qu'elles protègent ont été laissés hors de la livraison.
      */
     public function __construct(
         public readonly string $sha,
         public readonly ?string $parent,
         public readonly ?string $sourceHead,
+        public readonly array $keptLines = [],
     ) {}
 
     /** @return bool False si le dossier décompressé est identique à la dernière livraison (aucun commit créé). */

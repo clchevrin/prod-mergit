@@ -112,6 +112,93 @@ final class GitRollbackCommandTest extends GitWorkspaceTestCase
         self::assertNotSame('', $this->tag(ProdRollback::UNDO_TAG_PREFIX));
 
         self::assertStringContainsString("déjà à l'état du tag", $this->rollback(['--annuler' => true])->getDisplay());
+
+        // L'annulation s'annule de la même façon : un nouveau retour, sans commande git à taper.
+        self::assertStringContainsString('Pour revenir sur cette annulation : php bin/console mergit:rollback', $undo->getDisplay());
+        sleep(1);
+        self::assertSame(Command::SUCCESS, $this->rollback([], ['o'])->getStatusCode());
+        self::assertSame($this->base, $this->head());
+    }
+
+    public function testWhatTheServerProducedStaysInPlaceWhileTheCodeGoesBack(): void
+    {
+        $this->installVendor('v1');
+        $this->commitChanges($this->prod, ['files/planning.pdf' => "planning 1\n", 'files/perime.pdf' => "périmé\n"], 'Delta prod');
+        $this->deploy(['src/App.php' => "v2\n", 'src/Export.php' => "export\n"]);
+        // Après la v2, des agents déposent, remplacent et suppriment des documents, dans un dossier que le projet n'ignore pas : le
+        // « Delta prod » de la v3 les commite.
+        $this->commitChanges($this->prod, ['files/Contrat n°1 [été].pdf' => "contrat\n", 'files/planning.pdf' => "planning 2\n", 'files/perime.pdf' => null], 'Delta prod');
+        $this->deploy(['src/App.php' => "v3\n"], 'livraison-3');
+        $this->writeFile($this->prod, 'files/jamais-commite.pdf', "dernier\n");
+        $documents = ['Contrat n°1 [été].pdf' => "contrat\n", 'jamais-commite.pdf' => "dernier\n", 'planning.pdf' => "planning 2\n"];
+
+        $first = $this->rollback([], ['o']);
+
+        self::assertSame("v2\n", self::text($this->prod . '/src/App.php'), $first->getDisplay());
+        self::assertSame($documents, $this->documents());
+        self::assertStringNotContainsString('laissés en place', $first->getDisplay(), 'Rien n’était menacé.');
+
+        // Second retour, avant la v2 : l'état visé ne connaît ni le contrat, ni le nouveau planning, ni la suppression.
+        sleep(1);
+        $inode  = fileinode($this->prod . '/files/Contrat n°1 [été].pdf');
+        $second = $this->rollback([], ['o']);
+
+        self::assertSame(Command::SUCCESS, $second->getStatusCode(), $second->getDisplay());
+        self::assertSame("v1\n", self::text($this->prod . '/src/App.php'));
+        self::assertFileDoesNotExist($this->prod . '/src/Export.php');
+        self::assertSame($documents, $this->documents());
+        self::assertSame($inode, fileinode($this->prod . '/files/Contrat n°1 [été].pdf'), 'Le document n’a pas quitté le disque, même un instant.');
+        self::assertMatchesRegularExpression('#Fichiers du serveur, laissés en place:\s+\* files/Contrat n°1 \[été\]\.pdf\s+\* files/perime\.pdf \(supprimé\)\s+\* files/planning\.pdf#u', $second->getDisplay());
+
+        // Le contrat et le planning sont remplacés, puis le retour annulé : le code revient, les documents restent à jour.
+        sleep(1);
+        $this->writeFile($this->prod, 'files/Contrat n°1 [été].pdf', "contrat signé\n");
+        $this->writeFile($this->prod, 'files/planning.pdf', "planning 3\n");
+        $undo = $this->rollback(['--annuler' => true], ['o']);
+
+        self::assertSame(Command::SUCCESS, $undo->getStatusCode(), $undo->getDisplay());
+        self::assertSame("v2\n", self::text($this->prod . '/src/App.php'));
+        self::assertSame(array_replace($documents, ['Contrat n°1 [été].pdf' => "contrat signé\n", 'planning.pdf' => "planning 3\n"]), $this->documents());
+        self::assertMatchesRegularExpression('#laissés en place:\s+\* files/planning\.pdf\s+\* files/Contrat n°1 \[été\]\.pdf\s+[^*]#u', $undo->getDisplay(), 'Seuls ceux qui diffèrent sont signalés.');
+    }
+
+    public function testAFileTheTargetIgnoresOrTheServerMadeAgainIsNotLost(): void
+    {
+        // La v2 retire du projet un secret versionné par erreur, recréé ensuite à la main, et apporte une configuration jusque-là ignorée.
+        $this->installVendor('v1');
+        $this->commitChanges($this->prod, ['.gitignore' => "/vendor/\n/config/local/\n", 'secret.yaml' => "v1\n", 'note.txt' => "v1\n", 'src/foo.php' => "v1\n", 'export' => "v1\n"], 'Livraison 1');
+        $this->deploy(['.gitignore' => "/vendor/\n/secret.yaml\n", 'secret.yaml' => null, 'note.txt' => null, 'config/local/ldap.yaml' => "v2\n", 'src/foo.php' => null, 'src/Foo.php' => "v2\n", 'export' => null, 'export/tout.php' => "v2\n"]);
+        $this->writeFile($this->prod, 'secret.yaml', "refait sur le serveur\n");
+        $this->writeFile($this->prod, 'note.txt', "v1\n");
+
+        $tester = $this->rollback([], ['o']);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertSame("refait sur le serveur\n", self::text($this->prod . '/secret.yaml'));
+        self::assertSame("v2\n", self::text($this->prod . '/config/local/ldap.yaml'), 'Sa version d’avant n’est pas dans git : mieux vaut celle-ci que rien.');
+        self::assertMatchesRegularExpression('#laissés en place:\s+\* secret\.yaml\s+\* config/local/ldap\.yaml\s+[^*]#u', $tester->getDisplay(), 'note.txt est le même qu’avant : rien à en dire.');
+        self::assertSame("v1\n", self::text($this->prod . '/src/foo.php'), 'Renommé en changeant de casse : c’est du code, pas un fichier recréé.');
+        self::assertSame("v1\n", self::text($this->prod . '/export'), 'Un dossier de la livraison n’est pas un fichier recréé.');
+        self::assertSame('M secret.yaml', trim($this->git(['status', '--porcelain'], $this->prod)->getOutput()));
+    }
+
+    public function testAServerFileMovedByTheMergeGoesBackWithIt(): void
+    {
+        // Le projet renomme un dossier où le serveur avait ajouté un fichier : la fusion l'a déplacé avec les autres, le retour l'y ramène.
+        $this->installVendor('v1');
+        $this->commitChanges($this->prod, ['src/Ancien/Correctif.php' => "prod\n"], 'Delta prod');
+        $this->git(['checkout', '--quiet', '-b', 'livraison'], $this->prod);
+        $this->commitChanges($this->prod, ['src/App.php' => "v2\n"], 'Livraison v2');
+        $this->git(['checkout', '--quiet', 'main'], $this->prod);
+        $this->git(['merge', '--no-ff', '--no-commit', 'livraison'], $this->prod);
+        $this->git(['mv', 'src/Ancien', 'src/Nouveau'], $this->prod);
+        $this->git(['commit', '--quiet', '-m', 'Déploiement v2'], $this->prod);
+
+        $tester = $this->rollback([], ['o']);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertFileExists($this->prod . '/src/Ancien/Correctif.php');
+        self::assertFileDoesNotExist($this->prod . '/src/Nouveau/Correctif.php');
     }
 
     public function testDependenciesFollowTheCode(): void
@@ -240,15 +327,31 @@ final class GitRollbackCommandTest extends GitWorkspaceTestCase
         return $tester;
     }
 
-    /** Déploiement v2 fusionné comme le fait mergit:merge ; renvoie le commit de fusion. */
-    private function deploy(): string
+    /**
+     * Déploiement fusionné comme le fait mergit:merge ; renvoie le commit de fusion.
+     *
+     * @param array<string, string|null>|null $changes Contenu de la livraison ; null pour la v2, qui change App.php et composer.lock et ajoute Export.php.
+     */
+    private function deploy(?array $changes = null, string $branch = 'livraison'): string
     {
-        $this->git(['checkout', '--quiet', '-b', 'livraison'], $this->prod);
-        $this->commitChanges($this->prod, ['src/App.php' => "v2\n", 'src/Export.php' => "export\n", 'composer.lock' => self::lock('v2')], 'Livraison v2');
+        $this->git(['checkout', '--quiet', '-b', $branch], $this->prod);
+        $this->commitChanges($this->prod, $changes ?? ['src/App.php' => "v2\n", 'src/Export.php' => "export\n", 'composer.lock' => self::lock('v2')], 'Livraison v2');
         $this->git(['checkout', '--quiet', 'main'], $this->prod);
-        $this->git(['merge', '--no-ff', '-m', 'Déploiement 2026-12-08 09:00 — v2', 'livraison'], $this->prod);
+        $this->git(['merge', '--no-ff', '-m', 'Déploiement 2026-12-08 09:00 — v2', $branch], $this->prod);
 
         return $this->head();
+    }
+
+    /** @return array<string, string> Contenu des documents de files/, par nom. */
+    private function documents(): array
+    {
+        $documents = [];
+        foreach (glob($this->prod . '/files/*') ?: [] as $file) {
+            $documents[basename($file)] = self::text($file);
+        }
+        ksort($documents);
+
+        return $documents;
     }
 
     /** Met en place en prod le vendor/ d'une version, depuis un dossier décompressé, comme mergit:merge après le déploiement. */

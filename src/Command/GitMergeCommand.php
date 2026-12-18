@@ -18,8 +18,8 @@ declare(strict_types=1);
 namespace Clchevrin\ProdMergit\Command;
 
 use Clchevrin\ProdMergit\Exception\DeploymentException;
-use Clchevrin\ProdMergit\Exception\GitUnavailableException;
 use Clchevrin\ProdMergit\Model\Delivery;
+use Clchevrin\ProdMergit\Model\IgnoreGap;
 use Clchevrin\ProdMergit\Model\ProdState;
 use Clchevrin\ProdMergit\Model\Simulation;
 use Clchevrin\ProdMergit\Model\SourceCheck;
@@ -32,6 +32,7 @@ use Clchevrin\ProdMergit\Service\MergeSimulator;
 use Clchevrin\ProdMergit\Service\MergitContext;
 use Clchevrin\ProdMergit\Service\MergitSettings;
 use Clchevrin\ProdMergit\Service\ProdConsole;
+use Clchevrin\ProdMergit\Service\ProdIgnore;
 use Clchevrin\ProdMergit\Service\ProdMerger;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
@@ -51,7 +52,8 @@ use Symfony\Component\Console\Output\OutputInterface;
  *   1. Contrôles : version de git, variables, B différent de la prod, aucune fusion en cours en prod.
  *   2. Préparation de B (.git créé s'il manque), du relais (créé s'il manque) et du remote.
  *   3. Garde-fou Source-HEAD : l'archive doit contenir la dernière livraison.
- *   4. Commit de livraison construit à côté de B (HEAD et index de B inchangés), déposé sur une
+ *   4. Fichiers que le .gitignore de la prod protège et que la livraison remplacerait : question, puis
+ *      commit de livraison construit à côté de B (HEAD et index de B inchangés), déposé sur une
  *      référence temporaire du relais : « main » n'est pas touché.
  *   5. Simulation dans la prod (git merge-tree) et rapport : nature de la prod (nouvelle ou en
  *      service), ajouts, modifications, renommages, suppressions et conflits prévus.
@@ -86,6 +88,7 @@ final class GitMergeCommand extends AbstractGitCommand
      * @param DependencyStore $dependencies Dossiers de dépendances de la prod.
      * @param ProdConsole $console bin/console de la prod (assets, cache, post_deploy).
      * @param IgnoreChecker $ignore Lecture du .gitignore de B (dépendances).
+     * @param ProdIgnore $prodIgnore Fichiers que la prod protège.
      * @param MergitSettings $settings Réglages du projet (commandes post_deploy).
      */
     public function __construct(
@@ -98,6 +101,7 @@ final class GitMergeCommand extends AbstractGitCommand
         private readonly DependencyStore $dependencies,
         private readonly ProdConsole $console,
         private readonly IgnoreChecker $ignore,
+        private readonly ProdIgnore $prodIgnore,
         private readonly MergitSettings $settings = new MergitSettings(),
     ) {
         parent::__construct($context->projectDir());
@@ -126,11 +130,7 @@ final class GitMergeCommand extends AbstractGitCommand
         $this->useGit($this->runner, $output);
         $this->io->title($abort ? 'Abandon de la fusion en cours' : 'Livraison vers la prod' . ($dryRun ? ' — simulation' : ''));
 
-        try {
-            $this->io->ok('git ' . $this->runner->ensureSupported());
-        } catch (GitUnavailableException $e) {
-            $this->io->error($e->getMessage());
-
+        if (!$this->checkGit($this->runner, relay: !$abort)) {
             return Command::FAILURE;
         }
 
@@ -178,9 +178,9 @@ final class GitMergeCommand extends AbstractGitCommand
 
             return Command::FAILURE;
         }
-        $damage = $this->merger->damage($target);
-        if (null !== $damage) {
-            $this->io->error($damage);
+        $stop = MergitContext::overlap(['relais' => $relay, 'prod' => $target, 'dossier décompressé' => $source]) ?? $this->merger->damage($target);
+        if (null !== $stop) {
+            $this->io->error($stop);
 
             return Command::FAILURE;
         }
@@ -286,7 +286,7 @@ final class GitMergeCommand extends AbstractGitCommand
     }
 
     /**
-     * Étapes 2 à 4 : prépare B et le relais, applique le garde-fou, construit et dépose la livraison.
+     * Étapes 2 à 4 : prépare B et le relais, applique le garde-fou, écarte ce que la prod garde, construit et dépose la livraison.
      *
      * @return Delivery|null Null si la livraison a été refusée, B ne connaissant pas la précédente.
      *
@@ -340,10 +340,22 @@ final class GitMergeCommand extends AbstractGitCommand
             );
         }
 
+        ['tree' => $tree, 'gap' => $gap] = $this->io->step(
+            '.gitignore de la prod:',
+            function () use ($source, $target): array {
+                $tree = $this->delivery->inventory($source);
+
+                return ['tree' => $tree, 'gap' => $this->prodIgnore->review($target, $source, $tree)];
+            },
+            static fn (array $review): string => $review['gap']->summary(),
+        );
+        $replace = $this->mayReplace($gap, $dryRun);
+        $without = [...$gap->kept, ...($replace ? [] : $gap->files())];
+
         return $this->io->step(
             'Commit de livraison:',
-            function () use ($source, $remote, $tip, $message): Delivery {
-                $delivery = $this->delivery->build($source, $tip, $message);
+            function () use ($source, $remote, $tip, $message, $tree, $without, $replace, $gap): Delivery {
+                $delivery = $this->delivery->build($source, $tip, $message, $tree, $without, $replace ? [] : $gap->lines());
                 $this->delivery->publishPreview($source, $remote, $delivery);
 
                 return $delivery;
@@ -353,6 +365,42 @@ final class GitMergeCommand extends AbstractGitCommand
                 : 'aucun changement depuis la dernière livraison')
                 . ', déposé sur ' . DeliveryBuilder::PREVIEW_REF,
         );
+    }
+
+    /**
+     * Montre ce que la prod protège et que la livraison n'écarte plus, et demande s'il faut remplacer ces fichiers.
+     *
+     * Une ligne retirée du .gitignore sans qu'aucun fichier soit en danger est seulement signalée.
+     *
+     * @return bool True si la livraison doit remplacer les fichiers en danger.
+     */
+    private function mayReplace(IgnoreGap $gap, bool $dryRun): bool
+    {
+        if ([] !== $gap->kept) {
+            $this->io->writeln('Fichiers que la prod garde depuis un « non » précédent (.mergit/gitignore) :');
+            $this->io->shortListing(array_map(OutputFormatter::escape(...), $gap->kept));
+        }
+        if ([] !== $gap->missing) {
+            $this->io->writeln('Lignes du .gitignore de la prod absentes de la livraison :');
+            $this->io->shortListing(array_map(OutputFormatter::escape(...), $gap->missing));
+        }
+        if ([] === $gap->endangered) {
+            return false;
+        }
+
+        $this->io->writeln('<comment>La livraison remplacerait ces fichiers, sans retour arrière possible :</comment>');
+        $this->io->shortListing(array_map(OutputFormatter::escape(...), $gap->files()));
+        if ($dryRun) {
+            $this->io->note('« mergit:merge » demandera s’il faut les remplacer. Cette simulation les laisse hors de la livraison.');
+
+            return false;
+        }
+        $replace = $this->io->confirm('Est-ce volontaire ? Les remplacer ?');
+        if (!$replace) {
+            $this->io->ok('la prod garde les siens : ils restent hors de la livraison');
+        }
+
+        return $replace;
     }
 
     /**
@@ -382,6 +430,9 @@ final class GitMergeCommand extends AbstractGitCommand
             return $this->finish($target, $source, null, "Nouvelle prod installée à partir du relais :\n{$target}");
         }
 
+        if ([] !== $delivery->keptLines) {
+            $this->prodIgnore->keep($target, $delivery->sha, $delivery->keptLines);
+        }
         if (ProdState::WithoutHistory === $simulation->prodState) {
             $this->io->step(
                 'Commit de référence:',
@@ -438,9 +489,9 @@ final class GitMergeCommand extends AbstractGitCommand
             $this->io->writeln([
                 'Si « php bin/console » ne démarre plus dans la prod (marqueur dans un fichier chargé au démarrage,',
                 'comme src/Kernel.php), lancez-le depuis ce dossier.',
-                "L'audit liste ce qui reste, pose les questions pour les suppressions et les binaires, puis boucle la",
-                'fusion quand tout est arbitré ; il proposera ensuite les dépendances, le cache, les assets et les',
-                'commandes post_deploy.',
+                "L'audit liste ce qui reste, pose les questions pour les suppressions, les renommages et les binaires, puis",
+                'boucle la fusion quand tout est arbitré ; il proposera ensuite les dépendances, le cache, les assets et',
+                'les commandes post_deploy.',
                 'Pour tout abandonner : <comment>php bin/console mergit:merge --abort</comment>',
             ]);
             $this->io->newLine();

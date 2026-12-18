@@ -79,7 +79,7 @@ final class GitInitCommand extends AbstractGitCommand
             return Command::FAILURE;
         }
         try {
-            $this->git->ensureSupported();
+            $this->git->ensureSupported(relay: true);
         } catch (GitUnavailableException $e) {
             $this->io->error($e->getMessage());
 
@@ -212,6 +212,7 @@ final class GitInitCommand extends AbstractGitCommand
         if (self::same($path, $project)) {
             throw new InvalidArgumentException('Le relais ne peut pas être ce dossier même : il faut un dossier dédié.');
         }
+        self::separate(['relais' => $path, 'ce dossier' => $project]);
         if (!self::isEmptyDir($path)) {
             $answer = $this->git->run(['rev-parse', '--is-bare-repository', '--git-dir'], $path)->getOutput();
             if ("true\n." !== trim(str_replace("\r", '', $answer))) {
@@ -232,6 +233,7 @@ final class GitInitCommand extends AbstractGitCommand
         if (null !== $relay && self::same($path, $relay)) {
             throw new InvalidArgumentException('La prod ne peut pas être le relais.');
         }
+        self::separate(['prod' => $path, 'relais' => $relay, 'ce dossier' => $project]);
 
         return $path;
     }
@@ -253,6 +255,19 @@ final class GitInitCommand extends AbstractGitCommand
         }
 
         return $exclude;
+    }
+
+    /**
+     * @param array<string, string|null> $dirs Rôle => chemin.
+     *
+     * @throws InvalidArgumentException L'un est dans l'autre.
+     */
+    private static function separate(array $dirs): void
+    {
+        $overlap = MergitContext::overlap($dirs);
+        if (null !== $overlap) {
+            throw new InvalidArgumentException($overlap);
+        }
     }
 
     /** @throws InvalidArgumentException */

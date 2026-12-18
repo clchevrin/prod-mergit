@@ -154,6 +154,22 @@ final class MergeSimulatorTest extends GitWorkspaceTestCase
         self::assertSame(ConflictSide::Dev, $simulation->conflicts->deletions[0]->deletedIn);
     }
 
+    public function testAFileRenamedOnBothSidesIsOnlyAConflict(): void
+    {
+        $this->writeFile($this->source, 'src/Aide.php', str_replace('ligne', 'aide', self::facture()));
+        $this->commitAll($this->source, 'Page d’aide');
+        $this->promoteAndCloneProd();
+        $this->git(['mv', 'src/Aide.php', 'src/Assistance.php'], $this->prod);
+        $this->commitAll($this->prod, 'Renommé en prod');
+        $this->git(['mv', 'src/Aide.php', 'src/Guide.php'], $this->source);
+        $this->commitAll($this->source, 'Renommé en dév');
+
+        $simulation = $this->simulate($this->deliver());
+
+        self::assertSame('src/Guide.php', $simulation->conflicts->renames[0]->inDev ?? null);
+        self::assertSame([], [...$simulation->added, ...$simulation->modified, ...$simulation->deleted, ...$simulation->renamed], 'Ni ajout, ni suppression à confirmer.');
+    }
+
     public function testAProdThatAlreadyHasTheDeliveryHasNothingToDo(): void
     {
         $this->promoteAndCloneProd();

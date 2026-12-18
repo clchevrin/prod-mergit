@@ -14,11 +14,26 @@ declare(strict_types=1);
 
 namespace Clchevrin\ProdMergit\Tests\Integration;
 
+use Clchevrin\ProdMergit\Command\GitCheckCommand;
+use Clchevrin\ProdMergit\Command\GitMergeCommand;
+use Clchevrin\ProdMergit\Command\GitRollbackCommand;
 use Clchevrin\ProdMergit\Exception\DeploymentException;
 use Clchevrin\ProdMergit\Exception\GitUnavailableException;
+use Clchevrin\ProdMergit\Service\ConflictInspector;
+use Clchevrin\ProdMergit\Service\DeliveryBuilder;
+use Clchevrin\ProdMergit\Service\DependencyStore;
 use Clchevrin\ProdMergit\Service\GitRunner;
+use Clchevrin\ProdMergit\Service\IgnoreChecker;
+use Clchevrin\ProdMergit\Service\MergeSimulator;
+use Clchevrin\ProdMergit\Service\MergitContext;
+use Clchevrin\ProdMergit\Service\ProdConsole;
+use Clchevrin\ProdMergit\Service\ProdIgnore;
+use Clchevrin\ProdMergit\Service\ProdMerger;
+use Clchevrin\ProdMergit\Service\ProdRollback;
+use Clchevrin\ProdMergit\Service\SnapshotWriter;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Output\BufferedOutput;
 use Symfony\Component\Console\Output\OutputInterface;
 
@@ -114,6 +129,45 @@ final class GitRunnerTest extends GitWorkspaceTestCase
         $this->expectExceptionMessage('Exécution impossible : Git 2.30.1 détecté, 2.38 minimum requis. Vérifiez que git.exe est à jour.');
 
         (new GitRunner($this->fakeGit('git version 2.30.1.windows.1')))->ensureSupported();
+    }
+
+    public function testGit3StopsWhatGoesThroughTheRelayOnly(): void
+    {
+        // Git 3 ne reconnaît plus un dépôt bare ouvert par son chemin : sans cet arrêt, mergit croirait le relais abîmé.
+        $runner = new GitRunner($this->fakeGit('git version 3.0.1'));
+        self::assertSame('3.0.1', $runner->ensureSupported(), 'Un retour arrière ne touche que la prod : il reste possible.');
+
+        $this->expectException(GitUnavailableException::class);
+        $this->expectExceptionMessage('Exécution impossible : Git 3.0.1 détecté, cette version de mergit couvre git 2.38 à 2.x.');
+
+        $runner->ensureSupported(relay: true);
+    }
+
+    public function testTheCommandsSayWhenGitIsNotCovered(): void
+    {
+        $git       = new GitRunner($this->fakeGit('git version 3.0.1'));
+        $context   = new MergitContext($this->workspace);
+        $merger    = new ProdMerger($git);
+        $snapshot  = new SnapshotWriter($git);
+        $delivery  = new DeliveryBuilder($git, $snapshot);
+        $inspector = new ConflictInspector($git);
+        $store     = new DependencyStore($git);
+        $console   = new ProdConsole($git);
+        $ignore    = new IgnoreChecker($git);
+        $merge     = new GitMergeCommand($git, $context, $delivery, new MergeSimulator($git, $snapshot, $inspector), $inspector, $merger, $store, $console, $ignore, new ProdIgnore($git));
+
+        // Ces deux-là passent par le relais.
+        foreach ([$merge, new GitCheckCommand($git, $context, $delivery, $merger, $store, $console, $ignore)] as $command) {
+            $tester = $this->runCommand($command);
+            self::assertStringContainsString('Exécution impossible', $tester->getDisplay());
+            self::assertSame(Command::FAILURE, $tester->getStatusCode());
+        }
+
+        // Un retour arrière ou un abandon ne touchent que la prod.
+        foreach ([$this->runCommand(new GitRollbackCommand($git, $context, $merger, new ProdRollback($git), $store, $console)), $this->runCommand($merge, ['--abort' => true])] as $tester) {
+            self::assertStringContainsString('! git 3.0.1 : cette version de mergit couvre git 2.38 à 2.x', $tester->getDisplay());
+            self::assertStringNotContainsString('Exécution impossible', $tester->getDisplay());
+        }
     }
 
     // -------------------------------------------------------------------------

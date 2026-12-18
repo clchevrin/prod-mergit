@@ -130,14 +130,7 @@ final class IgnoreChecker
      */
     public function statuses(string $projectDir, array $paths): array
     {
-        if ([] === $paths) {
-            return [];
-        }
-
-        $gitDir = str_replace('\\', '/', sys_get_temp_dir()) . '/prod-mergit-ignore-' . bin2hex(random_bytes(4));
-        try {
-            $this->git->mustRun(['init', '--quiet', $gitDir], $projectDir, 'Lecture du .gitignore impossible.');
-
+        return [] === $paths ? [] : $this->withRepository(function (string $gitDir) use ($projectDir, $paths): array {
             $statuses = [];
             foreach ($paths as $path) {
                 $check = $this->git->run(
@@ -152,9 +145,64 @@ final class IgnoreChecker
             }
 
             return $statuses;
+        });
+    }
+
+    /**
+     * Chemins que des règles écartent, et la ligne qui décide pour chacun.
+     *
+     * Les règles sont lues comme un .gitignore posé à la racine ; la réponse ne dépend que de leur texte, pas de ce qui est sur le disque.
+     *
+     * @param string $rules Contenu du .gitignore ; la dernière ligne qui convient l'emporte.
+     * @param list<string> $paths Chemins relatifs à la racine.
+     *
+     * @return list<array{path: string, line: string}>
+     *
+     * @throws DeploymentException
+     */
+    public function matches(string $rules, array $paths): array
+    {
+        return [] === $paths || '' === trim($rules) ? [] : $this->withRepository(function (string $gitDir) use ($rules, $paths): array {
+            (new Filesystem())->dumpFile("{$gitDir}/.git/info/exclude", $rules);
+            $check = $this->git->run(["--git-dir={$gitDir}/.git", "--work-tree={$gitDir}", 'check-ignore', '--no-index', '--verbose', '-z', '--stdin'], $gitDir, [], implode("\0", $paths));
+            // check-ignore : 0 = au moins un chemin reconnu, 1 = aucun, autre = erreur.
+            if (0 !== $check->getExitCode() && 1 !== $check->getExitCode()) {
+                throw DeploymentException::gitFailed('Lecture des règles du .gitignore impossible.', $check);
+            }
+
+            // Pour chaque chemin reconnu : fichier de règles, numéro de ligne, ligne, chemin. Une ligne en « ! » le laisse passer.
+            $matches = [];
+            foreach (array_chunk(explode("\0", $check->getOutput()), 4) as $fields) {
+                if (isset($fields[3]) && !str_starts_with($fields[2], '!')) {
+                    $matches[] = ['path' => $fields[3], 'line' => $fields[2]];
+                }
+            }
+
+            return $matches;
+        });
+    }
+
+    /**
+     * Prête un dépôt git vide, créé dans le dossier temporaire et supprimé ensuite.
+     *
+     * @template T
+     *
+     * @param \Closure(string): T $read Reçoit le dossier du dépôt.
+     *
+     * @return T
+     *
+     * @throws DeploymentException
+     */
+    private function withRepository(\Closure $read): mixed
+    {
+        $dir = str_replace('\\', '/', sys_get_temp_dir()) . '/prod-mergit-ignore-' . bin2hex(random_bytes(4));
+        try {
+            $this->git->mustRun(['init', '--quiet', $dir], sys_get_temp_dir(), 'Lecture du .gitignore impossible.');
+
+            return $read($dir);
         } finally {
             try {
-                (new Filesystem())->remove($gitDir);
+                (new Filesystem())->remove($dir);
             } catch (IOExceptionInterface) {
             }
         }

@@ -347,9 +347,18 @@ final class DependencyStore
         );
         foreach ($items as $item) {
             \assert($item instanceof \SplFileInfo);
-            $name = substr(str_replace('\\', '/', $item->getPathname()), $root);
-            $item->isDir() ? $zip->addEmptyDir($name) : $zip->addFile($item->getPathname(), $name);
+            $path = $item->getPathname();
+            $name = substr(str_replace('\\', '/', $path), $root);
             ++$count;
+            // Livraison faite depuis le projet de dév lui-même : un paquet en dépôt « path » n'y est qu'un lien.
+            if (PathPackages::isLinkedPackage($path)) {
+                $package = PathPackages::content($path);
+                array_map(static fn (string $child): bool => $zip->addEmptyDir("{$name}/{$child}"), $package['dirs']);
+                array_map(static fn (string $child): bool => $zip->addFile("{$path}/{$child}", "{$name}/{$child}"), $package['files']);
+
+                continue;
+            }
+            $item->isDir() ? $zip->addEmptyDir($name) : $zip->addFile($path, $name);
         }
         if (0 === $count) {
             $zip->addFromString(self::EMPTY_MARKER, '');

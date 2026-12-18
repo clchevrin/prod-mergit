@@ -313,6 +313,25 @@ final class BrokenEnvironmentTest extends GitWorkspaceTestCase
         self::assertSame("APP_SECRET=prod\n", $this->inProd('.env.local'));
     }
 
+    public function testAProtectedFileStaysProtectedOnceTheHistoryIsGone(): void
+    {
+        // En dév, le .gitignore oublie .env.local. Réponse « non » : la prod garde le sien, même sans .git ni relais à la livraison suivante.
+        $this->writeFile($this->source, '.gitignore', "/var/\n/vendor/\n");
+        $this->writeFile($this->source, '.env.local', "APP_SECRET=poste\n");
+        $refused = $this->launch(GitMergeCommand::class, ['n', ...self::YES]);
+        self::assertSame(Command::SUCCESS, $refused->getStatusCode(), $refused->getDisplay());
+        $this->break(['relais', 'site/prod/.git']);
+        $this->writeFile($this->source, '.env.local', "APP_SECRET=poste-2\n");
+        $this->nextVersion();
+
+        $next = $this->deliver();
+
+        self::assertStringNotContainsString('en conflit.', $next->getDisplay());
+        self::assertStringNotContainsString('Est-ce volontaire', $next->getDisplay());
+        self::assertSame(self::lines([1 => 'ligne 1 v2', 5 => 'ligne 5 v3']), $this->inProd('src/App.php'));
+        $this->assertTheServerIsRespected();
+    }
+
     public function testFilesErasedOnPurposeStayErased(): void
     {
         $this->break(['site/prod/src/Stable.php']);

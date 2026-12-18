@@ -154,6 +154,18 @@ final class DeliveryBuilderTest extends GitWorkspaceTestCase
     //  Promotion sur main
     // -------------------------------------------------------------------------
 
+    public function testFilesLeftOutAreReportedEvenWhenNothingElseChanged(): void
+    {
+        // La même archive est relivrée, et la prod garde toujours son .env.local : ce refus est à noter comme la première fois.
+        $last = $this->deliverAndPromote();
+        $this->writeFile($this->source, '.env.local', "dév\n");
+
+        $delivery = $this->builder()->build($this->source, $last, null, null, ['.env.local'], ['/.env.local']);
+
+        self::assertSame($last, $delivery->sha);
+        self::assertSame(['/.env.local'], $delivery->keptLines);
+    }
+
     public function testPromotionPutsTheDeliveryOnMain(): void
     {
         $builder  = $this->builder();

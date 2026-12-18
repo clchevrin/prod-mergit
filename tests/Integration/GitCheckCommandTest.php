@@ -117,6 +117,16 @@ final class GitCheckCommandTest extends GitWorkspaceTestCase
         self::assertStringContainsString("n'est pas un relais", $tester->getDisplay());
     }
 
+    public function testItBlocksARelayPlacedInsideTheProd(): void
+    {
+        $this->setEnvironmentVariable('MERGIT_RELAY_DIR', $this->prod . '/relais');
+
+        $tester = $this->check($this->source);
+
+        self::assertSame(Command::FAILURE, $tester->getStatusCode());
+        self::assertStringContainsString("Un dossier est dans l'autre", $tester->getDisplay());
+    }
+
     public function testItBlocksAnArchivePackedWithoutTheLastDelivery(): void
     {
         $this->commitChanges($this->source, ['src/Export.php' => "export\n"], 'v2 en dév');

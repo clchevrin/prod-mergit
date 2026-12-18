@@ -32,6 +32,7 @@ use Clchevrin\ProdMergit\Service\Journal;
 use Clchevrin\ProdMergit\Service\MergeSimulator;
 use Clchevrin\ProdMergit\Service\MergitContext;
 use Clchevrin\ProdMergit\Service\ProdConsole;
+use Clchevrin\ProdMergit\Service\ProdIgnore;
 use Clchevrin\ProdMergit\Service\ProdMerger;
 use Clchevrin\ProdMergit\Service\ProdRollback;
 use Clchevrin\ProdMergit\Service\SnapshotWriter;
@@ -66,6 +67,7 @@ return static function (ContainerConfigurator $container): void {
     $services->set(ProdMerger::class);
     $services->set(DependencyStore::class);
     $services->set(IgnoreChecker::class);
+    $services->set(ProdIgnore::class);
     $services->set(ConfigWriter::class);
     $services->set(ProdConsole::class);
     $services->set(ProdRollback::class);

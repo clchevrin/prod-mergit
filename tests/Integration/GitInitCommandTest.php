@@ -83,6 +83,16 @@ final class GitInitCommandTest extends GitWorkspaceTestCase
         self::assertFileDoesNotExist($this->project . '/.env.local', 'Écriture refusée : rien n’est écrit.');
     }
 
+    public function testAFolderInsideAnotherIsAskedAgain(): void
+    {
+        // Relais dans le projet, puis prod qui contiendrait le relais.
+        $tester = $this->init([$this->project . '/var/relais', $this->prod . '/relais', $this->prod, $this->workspace . '/site', 'o', '', '', '', '', 'n']);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertSame(2, substr_count($tester->getDisplay(), "Un dossier est dans l'autre"));
+        self::assertSame("MERGIT_RELAY_DIR='{$this->prod}/relais'\nMERGIT_TARGET_DIR='{$this->workspace}/site'\n", file_get_contents($this->project . '/.env.local'));
+    }
+
     public function testTheRelayOfAnotherAccountIsStillARelay(): void
     {
         $this->git(['init', '--bare', $this->relay], $this->workspace);

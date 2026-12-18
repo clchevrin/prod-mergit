@@ -135,6 +135,88 @@ final class GitPackCommandTest extends GitWorkspaceTestCase
         self::assertContains('projet/var/cache/prod/container.php', $this->entries());
     }
 
+    public function testThePreviousArchiveIsReplacedOnceTheNewOneIsComplete(): void
+    {
+        // Deux archives de ce projet, une d'un projet au nom voisin ; plus une oubliée dans un sous-dossier du projet.
+        foreach (['projet-20261201-080000.zip', 'projet-20261130-173000.zip', 'projet-2-20261201-080000.zip'] as $name) {
+            $this->writeFile($this->out, $name, 'zip');
+        }
+        $this->writeFile($this->project, 'var/transferts/projet-20261015-090000.zip', 'zip');
+        $this->writeFile($this->project, 'vendor/lourd.bin', random_bytes(200 * 1024));
+
+        // Trop grosse, la nouvelle est supprimée : les précédentes sont encore là.
+        $refused = $this->pack(['--max-size' => '100K']);
+        self::assertSame(Command::FAILURE, $refused->getStatusCode());
+        self::assertStringContainsString('Aucune archive précédente n\'a été touchée', self::flat($refused));
+        self::assertCount(3, array_diff(scandir($this->out) ?: [], ['.', '..']));
+
+        $tester = $this->pack([]);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertMatchesRegularExpression('#2 archives précédentes trouvées, remplacées dès que la nouvelle sera complète: \* projet-20261130-173000\.zip — 3 o, du \d\d/.+ \* projet-20261201-080000\.zip — #u', self::flat($tester));
+        $left = array_values(array_diff(scandir($this->out) ?: [], ['.', '..']));
+        self::assertCount(2, $left);
+        self::assertContains('projet-2-20261201-080000.zip', $left, 'Un autre projet n’est pas concerné.');
+        $this->filesystem->remove($this->out . '/projet-2-20261201-080000.zip');
+        self::assertSame([], preg_grep('#\.zip#', $this->entries()) ?: [], 'Une archive dans l’archive doublerait sa taille à chaque fois.');
+        self::assertStringContainsString('Archives précédentes ignorées (elles auraient gonflé celle-ci) : 1', self::flat($tester));
+    }
+
+    public function testAnArchiveNamedByHandReplacesTheOneOfTheSameName(): void
+    {
+        $archive = $this->writeFile($this->project, 'var/transferts/livraison.zip', 'zip');
+
+        $tester = $this->pack(['destination' => 'var/transferts/livraison.zip']);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertStringContainsString('Archive précédente trouvée, remplacée dès que la nouvelle sera complète: * livraison.zip — 3 o', self::flat($tester));
+        self::assertSame(['livraison.zip'], array_values(array_diff(scandir(\dirname($archive)) ?: [], ['.', '..'])));
+        self::assertGreaterThan(100, filesize($archive));
+    }
+
+    public function testALinkedPackageIsPackedWithItsFiles(): void
+    {
+        // Paquet développé à côté et relié par Composer, avec un lien à l'intérieur ; un autre lien, qui n'est pas un paquet.
+        $package = $this->workspace . '/outil';
+        $this->initRepository($package);
+        $this->commitChanges($package, ['composer.json' => "{}\n", 'src/Outil.php' => "<?php\n", 'src/vendor/a.txt' => "gardé\n"], 'Outil v1');
+        $this->writeFile($package, 'vendor/autoload.php', "<?php // propre au paquet\n");
+        $this->git(['config', 'core.excludesFile', $this->writeFile($this->workspace, 'exclus', "/vendor/\n/src/lien\n")], $package);
+        $this->linkFolder($this->workspace, $package . '/src/lien');
+        $this->linkFolder($package, $this->project . '/vendor/acme/outil');
+        $this->linkFolder($this->workspace, $this->project . '/var/lien');
+        $installed = fn (): string => json_encode(['packages' => [
+            ['name' => 'acme/outil', 'dist' => ['type' => 'path', 'url' => '../outil', 'reference' => trim($this->git(['rev-parse', 'HEAD'], $package)->getOutput())]],
+            ['name' => 'symfony/console', 'dist' => ['type' => 'zip', 'url' => 'https://example.invalid/console.zip', 'reference' => 'abc']],
+        ]], \JSON_THROW_ON_ERROR);
+        $this->writeFile($this->project, 'vendor/composer/installed.json', $installed());
+
+        $tester = $this->pack([]);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertStringContainsString('Paquets liés, leurs fichiers sont dans l’archive : acme/outil', self::flat($tester));
+        self::assertStringContainsString('Liens symboliques ignorés (leur cible n’aurait pas de sens sur le serveur) : 1', self::flat($tester));
+        self::assertStringNotContainsString('composer update', $tester->getDisplay(), 'Installé tel qu’il est aujourd’hui : rien à signaler.');
+        self::assertSame(
+            ['projet/vendor/acme/outil/', 'projet/vendor/acme/outil/composer.json', 'projet/vendor/acme/outil/src/', 'projet/vendor/acme/outil/src/Outil.php', 'projet/vendor/acme/outil/src/vendor/', 'projet/vendor/acme/outil/src/vendor/a.txt'],
+            array_values(preg_grep('#^projet/vendor/acme/outil/#', $this->entries(sorted: true)) ?: []),
+        );
+
+        // Corrigé depuis, commité ou non, sans « composer update » : composer.lock n'en sait rien, la prod garderait l'ancien.
+        $this->writeFile($package, 'src/Outil.php', "<?php // corrigé\n");
+        $edited = $this->pack([]);
+        $this->commitAll($package, 'Outil v2');
+        $committed = $this->pack([]);
+        foreach ([$edited, $committed] as $stale) {
+            self::assertSame(Command::SUCCESS, $stale->getStatusCode(), 'L’archive se fait quand même.');
+            self::assertStringContainsString('lancez « composer update acme/outil », puis refaites l\'archive', self::flat($stale));
+        }
+
+        // Paquet sans git : rien ne dit s'il a changé.
+        $this->filesystem->rename($package . '/.git', $this->workspace . '/outil.git');
+        self::assertStringContainsString('Paquets installés depuis un dossier sans git : acme/outil', self::flat($this->pack([])));
+    }
+
     public function testVerbosityShowsTheGitCommandsLikeTheOtherCommands(): void
     {
         $settings = new MergitSettings(exclude: ['var/cache']);
@@ -263,7 +345,7 @@ final class GitPackCommandTest extends GitWorkspaceTestCase
     private static function flat(CommandTester $tester): string { return (string) preg_replace('/\s+/', ' ', $tester->getDisplay()); }
 
     /** @return list<string> Entrées de l'unique archive du dossier de sortie, séparateurs « / ». */
-    private function entries(): array
+    private function entries(bool $sorted = false): array
     {
         $archives = glob($this->out . '/*.zip') ?: [];
         self::assertCount(1, $archives);
@@ -275,6 +357,9 @@ final class GitPackCommandTest extends GitWorkspaceTestCase
             $entries[] = str_replace('\\', '/', (string) $zip->getNameIndex($i));
         }
         $zip->close();
+        if ($sorted) {
+            sort($entries);
+        }
 
         return $entries;
     }

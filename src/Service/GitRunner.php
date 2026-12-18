@@ -35,6 +35,9 @@ final class GitRunner
     /** Version minimale : `git merge-tree --write-tree`, qui simule la fusion du dry-run, date de 2.38. */
     public const MINIMUM_VERSION = '2.38';
 
+    /** Versions couvertes, telles qu'elles sont annoncées ({@see self::covers()}). */
+    public const COVERED = self::MINIMUM_VERSION . ' à 2.x';
+
     /** Identité de repli des commits de mergit sur un serveur où git n'en connaît aucune. */
     public const FALLBACK_IDENTITY = ['name' => 'prod-mergit', 'email' => 'mergit@localhost'];
 
@@ -91,21 +94,22 @@ final class GitRunner
      * @param list<string> $args Arguments transmis à git (sans le mot « git »).
      * @param string $cwd Dossier de travail : B, le relais ou la prod selon l'étape.
      * @param array<string, string> $env Variables ajoutées à l'environnement hérité (ex. GIT_INDEX_FILE).
+     * @param string|null $input Entrée standard : une longue liste de chemins dépasserait la longueur maximale d'une ligne de commande Windows.
      *
      * @return Process Processus exécuté : interroger isSuccessful(), getOutput()…
      *
      * @throws DeploymentException
      */
-    public function run(array $args, string $cwd, array $env = []): Process
+    public function run(array $args, string $cwd, array $env = [], ?string $input = null): Process
     {
-        $process = $this->launch($args, $cwd, $env);
+        $process = $this->launch($args, $cwd, $env, $input);
         if (null === self::refusedFolder($process)) {
             return $process;
         }
         $this->allow($process);
         unset($this->visited[$cwd]);
 
-        return $this->run($args, $cwd, $env);
+        return $this->run($args, $cwd, $env, $input);
     }
 
     /**
@@ -114,10 +118,10 @@ final class GitRunner
      * @param list<string> $args
      * @param array<string, string> $env
      */
-    private function launch(array $args, string $cwd, array $env = []): Process
+    private function launch(array $args, string $cwd, array $env = [], ?string $input = null): Process
     {
         $output = $this->output;
-        $process = new Process([$this->binary, ...$args], $cwd, $env + self::boundary($cwd));
+        $process = new Process([$this->binary, ...$args], $cwd, $env + self::boundary($cwd), $input);
         $process->setTimeout(null);
 
         if (null !== $output && $output->isVerbose()) {
@@ -306,14 +310,15 @@ final class GitRunner
      * @param string $cwd Dossier de travail.
      * @param string $failure Ce qui n'a pas pu être fait, en clair (la sortie d'erreur de git y est ajoutée).
      * @param array<string, string> $env Variables ajoutées à l'environnement hérité.
+     * @param string|null $input Entrée standard.
      *
      * @return string Sortie standard de git.
      *
      * @throws DeploymentException Git a échoué.
      */
-    public function mustRun(array $args, string $cwd, string $failure, array $env = []): string
+    public function mustRun(array $args, string $cwd, string $failure, array $env = [], ?string $input = null): string
     {
-        $process = $this->run($args, $cwd, $env);
+        $process = $this->run($args, $cwd, $env, $input);
 
         if (!$process->isSuccessful()) {
             throw DeploymentException::gitFailed($failure, $process);
@@ -429,20 +434,31 @@ final class GitRunner
     }
 
     /**
-     * Vérifie que git est présent et assez récent : à appeler avant toute autre étape.
+     * Vérifie que git est présent et que mergit couvre sa version : à appeler avant toute autre étape.
+     *
+     * Cas concret : git 3 n'ouvre plus un dépôt bare désigné par son seul chemin. Le relais passerait pour abîmé, et le message
+     * conseillerait de le refaire. Une commande qui ne touche que la prod, comme un retour arrière, n'a pas à s'arrêter pour autant.
+     *
+     * @param bool $relay True si la commande passe par le relais.
      *
      * @return string Version détectée.
      *
-     * @throws GitUnavailableException Git introuvable ou antérieur à {@see self::MINIMUM_VERSION}.
+     * @throws GitUnavailableException Git introuvable, trop ancien, ou trop récent pour le relais.
      */
-    public function ensureSupported(): string
+    public function ensureSupported(bool $relay = false): string
     {
         $version = $this->version() ?? throw GitUnavailableException::notFound();
 
         if (version_compare($version, self::MINIMUM_VERSION, '<')) {
             throw GitUnavailableException::tooOld($version, self::MINIMUM_VERSION);
         }
+        if ($relay && !self::covers($version)) {
+            throw GitUnavailableException::notCovered($version, self::COVERED);
+        }
 
         return $version;
     }
+
+    /** @return bool True si mergit a été conçu et testé pour cette version de git. */
+    public static function covers(string $version): bool { return version_compare($version, self::MINIMUM_VERSION, '>=') && version_compare($version, '3.0', '<'); }
 }

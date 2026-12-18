@@ -39,9 +39,6 @@ final class ProdHistory
     private const COPY     = '.mergit/livraison.bundle';
     private const COPY_REF = 'refs/mergit/livraison';
 
-    private const BLOCK_START = '# >>> prod-mergit : .gitignore de la dernière livraison';
-    private const BLOCK_END   = '# <<< prod-mergit';
-
     /** @param GitRunner $git Exécution de git. */
     public function __construct(private readonly GitRunner $git) {}
 
@@ -78,13 +75,21 @@ final class ProdHistory
      */
     public function startingPoint(string $prodDir): ?string
     {
+        $delivery = self::noted($prodDir);
+
+        return null !== $delivery && $this->git->run(['cat-file', '-e', "{$delivery}^{commit}"], $prodDir)->isSuccessful() ? $delivery : null;
+    }
+
+    /** @return string|null Dernière livraison déployée : dans l'historique de la prod ou, s'il a disparu, dans .mergit/. */
+    public function last(string $prodDir): ?string { return (file_exists("{$prodDir}/.git") ? $this->deployed($prodDir) : null) ?? self::noted($prodDir); }
+
+    /** @return string|null Livraison notée dans .mergit/livraison ; null si le fichier manque ou est illisible. */
+    private static function noted(string $prodDir): ?string
+    {
         $file     = "{$prodDir}/" . self::MEMORY;
         $delivery = is_file($file) ? trim((string) file_get_contents($file)) : '';
-        if (1 !== preg_match('/^[0-9a-f]{40,64}$/', $delivery)) {
-            return null;
-        }
 
-        return $this->git->run(['cat-file', '-e', "{$delivery}^{commit}"], $prodDir)->isSuccessful() ? $delivery : null;
+        return 1 === preg_match('/^[0-9a-f]{40,64}$/', $delivery) ? $delivery : null;
     }
 
     /**
@@ -134,34 +139,11 @@ final class ProdHistory
             if ('' !== trim($fields[2])) {
                 return trim($fields[2]);
             }
-            if (str_starts_with($fields[1], 'Livraison ')) {
+            if (str_starts_with($fields[1], DeliveryBuilder::SUBJECT)) {
                 return $fields[0];
             }
         }
 
         return null;
-    }
-
-    /**
-     * Fait ignorer par la prod ce que le projet ignore, même si son .gitignore a disparu ou n'y a jamais été.
-     *
-     * Cas concret : le .gitignore de la prod est supprimé par erreur. Le « Delta prod » suivant commiterait vendor/, var/ et
-     * surtout .env.local : suivie par git, la configuration du serveur serait effacée du disque par un rollback.
-     *
-     * @param string $delivery Livraison dont le .gitignore fait référence.
-     *
-     * @throws DeploymentException
-     */
-    public function adoptIgnore(string $prodDir, string $delivery): void
-    {
-        $ignore  = $this->git->run(['show', "{$delivery}:.gitignore"], $prodDir);
-        $file    = $this->git->gitPath($prodDir, 'info/exclude');
-        $content = is_file($file) ? (string) file_get_contents($file) : '';
-        $kept    = rtrim((string) preg_replace('/^' . preg_quote(self::BLOCK_START, '/') . '.*?^' . preg_quote(self::BLOCK_END, '/') . '\R?/ms', '', $content));
-        $block   = $ignore->isSuccessful() ? self::BLOCK_START . "\n" . trim(str_replace("\r", '', $ignore->getOutput())) . "\n" . self::BLOCK_END . "\n" : '';
-
-        if (false === file_put_contents($file, "{$kept}\n{$block}")) {
-            throw new DeploymentException("Écriture impossible :\n  {$file}");
-        }
     }
 }

@@ -36,6 +36,9 @@ abstract class GitWorkspaceTestCase extends TestCase
     protected string $workspace;
     protected Filesystem $filesystem;
 
+    /** @var list<string> Liens à retirer avant le dossier de test : Filesystem::remove() échoue sur une jonction Windows. */
+    private array $links = [];
+
     protected function setUp(): void
     {
         if (!self::gitIsAvailable()) {
@@ -57,6 +60,9 @@ abstract class GitWorkspaceTestCase extends TestCase
     protected function tearDown(): void
     {
         $this->restoreEnvironmentVariables();
+        foreach ($this->links as $link) {
+            '\\' === \DIRECTORY_SEPARATOR ? @rmdir($link) : @unlink($link);
+        }
 
         // Git laisse des fichiers en lecture seule dans .git/objects : sous Windows
         // ils bloquent la suppression tant qu'on ne rétablit pas les droits.
@@ -90,6 +96,16 @@ abstract class GitWorkspaceTestCase extends TestCase
         file_put_contents($path, $contents);
 
         return $path;
+    }
+
+    /** Crée un lien vers un dossier comme le fait Composer pour un dépôt « path » : jonction sous Windows, lien symbolique ailleurs. */
+    protected function linkFolder(string $target, string $link): void
+    {
+        $this->filesystem->mkdir(\dirname($link));
+        '\\' === \DIRECTORY_SEPARATOR
+            ? exec(sprintf('mklink /J "%s" "%s"', str_replace('/', '\\', $link), str_replace('/', '\\', $target)))
+            : symlink($target, $link);
+        $this->links[] = $link;
     }
 
     /**

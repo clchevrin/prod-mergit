@@ -18,7 +18,7 @@ declare(strict_types=1);
 namespace Clchevrin\ProdMergit\Exception;
 
 /**
- * Git est introuvable ou trop ancien : aucune commande ne peut s'exécuter.
+ * Git est introuvable, trop ancien ou trop récent : la commande ne peut pas s'exécuter.
  *
  * Le message s'adresse à la personne qui lance la commande et s'affiche tel quel.
  */
@@ -39,5 +39,16 @@ final class GitUnavailableException extends \RuntimeException
     public static function tooOld(string $version, string $minimum): self
     {
         return new self("Exécution impossible : Git {$version} détecté, {$minimum} minimum requis. Vérifiez que git.exe est à jour.");
+    }
+
+    /**
+     * @param string $version Version détectée.
+     * @param string $covered Versions couvertes.
+     *
+     * @return self Git plus récent que ce que mergit couvre.
+     */
+    public static function notCovered(string $version, string $covered): self
+    {
+        return new self("Exécution impossible : Git {$version} détecté, cette version de mergit couvre git {$covered}. Mettez mergit à jour, ou installez un git 2.x.");
     }
 }

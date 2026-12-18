@@ -412,6 +412,9 @@ final class MergitStyle extends SymfonyStyle
         foreach ($report->binaries as $path) {
             $lines[] = OutputFormatter::escape($path) . ' — modifié des deux côtés, sans fusion ligne à ligne possible : une version à choisir';
         }
+        foreach ($report->renames as $conflict) {
+            $lines[] = OutputFormatter::escape("{$conflict->from} — renommé des deux côtés, {$conflict->inProd} en prod et {$conflict->inDev} en dév : un nom à choisir");
+        }
 
         return $lines;
     }
