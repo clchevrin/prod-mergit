@@ -50,6 +50,26 @@ enum Dependency: string
         };
     }
 
+    /** @return string Relevé de ce que l'outil a réellement installé, relatif à la racine du projet ({@see \Clchevrin\ProdMergit\Service\InstalledPackages}). */
+    public function installedFile(): string
+    {
+        return match ($this) {
+            self::Vendor       => 'vendor/composer/installed.json',
+            self::NodeModules  => 'node_modules/.package-lock.json',
+            self::AssetsVendor => 'assets/vendor/installed.php',
+        };
+    }
+
+    /** @return string Commande qui remet le dossier en accord avec son fichier de lock, sur le poste de dév. */
+    public function installCommand(): string
+    {
+        return match ($this) {
+            self::Vendor       => 'composer install',
+            self::NodeModules  => 'npm install',
+            self::AssetsVendor => 'php bin/console importmap:install',
+        };
+    }
+
     /** @return string Nom de l'archive d'une version, ex. « assets-vendor-3f9a2c1d0b4e.zip ». */
     public function archiveName(string $version): string { return str_replace('/', '-', $this->value) . "-{$version}.zip"; }
 

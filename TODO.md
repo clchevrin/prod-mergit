@@ -2,7 +2,8 @@
 
 Ce fichier sert de point de reprise pour une nouvelle session : il contient tout ce qui a
 été décidé (30/11/2026, complété le 08/12/2026). **Les 6 lots sont codés et testés**
-(08/12/2026). Reste : relecture d'ensemble par la développeuse, commits, tag `v1.0.0`.
+(08/12/2026) ; le lot 7 (21/12/2026) reprend les retours d'un bac à sable à plusieurs postes
+(décisions 38 à 42). Reste : relecture d'ensemble par la développeuse, commits, tag `v1.0.0`.
 La v1.0.0 compte comme première version : aucune compatibilité avec la 0.x n'est assurée.
 
 ## Règles de travail
@@ -270,6 +271,37 @@ Toutes respectent la verbosité (`-v` : commandes git exécutées ; `-vv` : leur
     fait choisir un nom, puis le fichier redevient un conflit ordinaire (`ProdMerger::settleRename()`). Relais,
     prod et dossier décompressé placés l'un dans l'autre : refusés par `init`, `check` et `merge`
     (`MergitContext::overlap()`).
+38. **Garde-fou : une question, plus de blocage** (21/12 ; revient sur 4 et 27). Cas concret (bac à sable) : une
+    pull request livrée depuis sa branche, puis fusionnée en « Squash and merge » : main contient le code livré
+    sous un autre commit, et la livraison suivante était bloquée sans issue (de même après un amend). Quand l'archive
+    connaît le commit `Source-HEAD` sans le contenir, `checkSource()` rend `SourceCheck::Diverged` ; `merge` pose la
+    même question que pour `Unknown` (« Livrer quand même ? », non par défaut et en `-n`, pas en `--dry-run`),
+    `check` en fait un point d'attention. Pas de comparaison du contenu avec la dernière livraison : ce qui se passe
+    dans le git de dév (squash, amend, ancienne version recommitée) relève de l'équipe.
+39. **Dépendances conformes à leur fichier de lock** (21/12). Cas concret (bac à sable) : `composer.lock` récupéré,
+    `composer install` oublié ; le `vendor/` sans le nouveau paquet était archivé sous la version du nouveau lock,
+    et la livraison suivante, correcte, le disait « à jour ». `InstalledPackages` compare chaque fichier de lock au
+    relevé de l'outil (`Dependency::installedFile()`) : absent, autre version, autre commit d'une même branche (sauf
+    paquet `path`), installé en trop (Composer seulement). Paquets de dév selon le `dev` du relevé ; npm : facultatifs
+    et de dév peuvent manquer ; importmap : entrées avec version seulement. Sans lock ou sans relevé : « non
+    vérifiable », rien n'est affirmé. Écart : refus de `pack`, arrêt de `merge` avant toute écriture (`--dry-run`
+    compris), point bloquant de `check`, avec la commande à lancer (`Dependency::installCommand()`).
+40. **`pack` signale le travail pas encore partagé** (21/12). Cas concret (bac à sable) : une correction livrée sans
+    commit ; la livraison suivante d'un collègue la retirait, et rien ne l'annonçait s'il avait touché le même
+    fichier. En fin d'archive, avertissement sans arrêt (`UnsharedWork`) : changements non commités
+    (`status --porcelain -z`, archives de `pack` exclues) et commits pas encore poussés (`@{upstream}`, d'après le
+    dernier fetch). Commiter et pousser avant de livrer reste une règle d'équipe : la commande la rappelle.
+41. **`.gitattributes` proposé par `pack`** (21/12). Cas concret (bac à sable) : un poste en `core.autocrlf=false`
+    commite un fichier en CRLF ; il paraît modifié en entier, et la fusion en prod le met tout en conflit. Si aucune
+    ligne `*` ne règle `text`, `eol` ou `binary`, `pack` propose la règle de prod-mergit (`LineEndings::RULES`), en
+    `[O/n]`, en tête d'un fichier existant ; après « oui », pas d'archive : `git add --renormalize .`, commit et
+    push, puis pack. En `-n` ou `-q`, signalé seulement ; la proposition revient à chaque pack. Sur le poste et pas
+    sur le serveur : la règle doit être dans le dépôt, et une livraison faite d'un poste qui ne l'a pas proposerait
+    de la supprimer.
+42. **Laissé aux équipes** (21/12) : marqueurs de conflit oubliés dans un fichier livré sans conflit en prod (pas de
+    recherche : au dév de relire avant de livrer) ; livraison sans `.git` (la suivante n'est pas vérifiée : dit dans le
+    README) ; livraisons simultanées (rien n'est appliqué en double ; README corrigé : les deux peuvent s'arrêter) ;
+    audit lancé depuis la prod et `ParseError` (README : en `APP_ENV=dev`, une classe de `src/` suffit).
 
 ## Déroulé cible de `mergit:merge` (lancé depuis B)
 
@@ -314,6 +346,9 @@ complète se fait avec `--dry-run`, avant la fusion.
 | `ConflictInspector` | marqueurs (`chemin:ligne`), suppressions en conflit, binaires, renommages divergents ; utilisé par `merge` et `audit` |
 | `ProdIgnore` | fichiers que la prod protège, lignes qu'elle garde après un « non » (point 31) |
 | `PathPackages` | paquets Composer installés depuis un dossier du poste (point 33) |
+| `InstalledPackages` | dossiers de dépendances face à leur fichier de lock (point 39) |
+| `UnsharedWork` | changements non commités, commits pas encore poussés (point 40) |
+| `LineEndings` | règle de fin de ligne du `.gitattributes`, proposée par `pack` (point 41) |
 | `DependencyStore` | détection, hash, archive zip, restauration, mise en place par renommage, version manquante |
 
 ## Lots
@@ -420,6 +455,16 @@ complète se fait avec `--dry-run`, avant la fusion.
       - `offerAssetsAndCache(…, $postDeploy)` ; arguments d'une commande séparés par des espaces ;
       - README : configuration en deux parties, options de pack, keep, post_deploy, audit depuis
         la prod, rollback et base de données ; section 0.x retirée.
+- [x] **Lot 7 — Retours du bac à sable multi-postes** (21/12, décisions 38 à 42).
+      Fait :
+      - `SourceCheck::Diverged`, `DeliveryBuilder::sourceHead()` ; question dans `merge`, point d'attention
+        dans `check` ;
+      - `InstalledPackages` (`review()`, `faulty()`, `summary()`, `explain()`, `commands()`), branché dans
+        `pack` (étape « Dépendances installées »), `merge` (contrôles) et `check` (« Projet ») ;
+        `Dependency::installedFile()`, `installCommand()` ;
+      - `UnsharedWork` et `LineEndings` dans `pack` ; `MergitStyle::numbered(…, $from)` ;
+      - README : pack (dépendances installées, fins de ligne, travail pas encore partagé), check, merge,
+        audit (`ParseError`), « À plusieurs sur le même relais » réécrit.
 
 ## Après la v1.0.0 (idées, rien de décidé)
 

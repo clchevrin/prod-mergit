@@ -24,6 +24,7 @@ use Clchevrin\ProdMergit\Service\DeliveryBuilder;
 use Clchevrin\ProdMergit\Service\DependencyStore;
 use Clchevrin\ProdMergit\Service\GitRunner;
 use Clchevrin\ProdMergit\Service\IgnoreChecker;
+use Clchevrin\ProdMergit\Service\InstalledPackages;
 use Clchevrin\ProdMergit\Service\MergitContext;
 use Clchevrin\ProdMergit\Service\MergitSettings;
 use Clchevrin\ProdMergit\Service\ProdConsole;
@@ -190,6 +191,13 @@ final class GitCheckCommand extends AbstractGitCommand
         } elseif ([] !== $this->settings->exclude) {
             $this->io->ok('exclusions de mergit:pack : toutes ignorées par le .gitignore');
         }
+        $installed = InstalledPackages::review($source);
+        $faulty    = InstalledPackages::faulty($installed);
+        if ([] !== $faulty) {
+            $this->fail(InstalledPackages::explain($faulty) . "\nSur le poste de dév, lancez " . InstalledPackages::commands($faulty) . ", puis refaites l'archive (mergit:pack).");
+        } elseif (InstalledPackages::anyVerified($installed)) {
+            $this->io->ok('dépendances : ' . InstalledPackages::summary($installed));
+        }
 
         // Variable absente : déjà signalée dans « Environnement ».
         if (null === $relay) {
@@ -240,6 +248,14 @@ final class GitCheckCommand extends AbstractGitCommand
         $check = $this->delivery->checkSource($source, $tip, $relay);
         if (SourceCheck::Unknown === $check) {
             $this->io->warn("garde-fou Source-HEAD : cet historique git ne connaît pas la dernière livraison (.git recréé, ou poste en retard), « mergit:merge » posera la question");
+
+            return;
+        }
+        if (SourceCheck::Diverged === $check) {
+            $this->io->warn(
+                'garde-fou Source-HEAD : cet historique git connaît la dernière livraison sans la contenir (squash, rebase, amend, ou livraison'
+                . ' récupérée sans être fusionnée), « mergit:merge » posera la question',
+            );
 
             return;
         }

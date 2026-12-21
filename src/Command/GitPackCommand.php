@@ -21,8 +21,11 @@ use Clchevrin\ProdMergit\Exception\DeploymentException;
 use Clchevrin\ProdMergit\Model\Dependency;
 use Clchevrin\ProdMergit\Service\GitRunner;
 use Clchevrin\ProdMergit\Service\IgnoreChecker;
+use Clchevrin\ProdMergit\Service\InstalledPackages;
+use Clchevrin\ProdMergit\Service\LineEndings;
 use Clchevrin\ProdMergit\Service\MergitSettings;
 use Clchevrin\ProdMergit\Service\PathPackages;
+use Clchevrin\ProdMergit\Service\UnsharedWork;
 use FilesystemIterator;
 use InvalidArgumentException;
 use RecursiveCallbackFilterIterator;
@@ -66,6 +69,9 @@ final class GitPackCommand extends AbstractGitCommand
 
     /** Nombre de dossiers les plus lourds listés quand l'archive dépasse la taille maximale. */
     private const HEAVIEST_SHOWN = 5;
+
+    /** Nombre de changements non commités nommés avant troncature. */
+    private const MAX_UNSHARED = 10;
 
     /**
      * @param string $projectDir Racine du projet à archiver.
@@ -163,6 +169,20 @@ final class GitPackCommand extends AbstractGitCommand
             $this->io->error(IgnoreChecker::explainExclusions($delivered));
 
             return Command::FAILURE;
+        }
+
+        // Chaque dossier de dépendances doit contenir ce qu'attend son fichier de lock : la prod l'archivera sous cette version.
+        $installed = $this->io->step('Dépendances installées:', static fn (): array => InstalledPackages::review($root), InstalledPackages::summary(...));
+        $faulty    = InstalledPackages::faulty($installed);
+        if ([] !== $faulty) {
+            $this->io->error(InstalledPackages::explain($faulty) . "\nLancez " . InstalledPackages::commands($faulty) . ', puis relancez mergit:pack.');
+
+            return Command::FAILURE;
+        }
+
+        // Règle de fin de ligne : proposée ici, d'où partent les commits ; écrite, elle doit être commitée avant l'archive.
+        if ($this->offerLineEndings($root, $input)) {
+            return Command::SUCCESS;
         }
 
         // --- Étape 1 : où écrire l'archive ? -------------------------------------
@@ -299,6 +319,7 @@ final class GitPackCommand extends AbstractGitCommand
         $this->reportSkipped($scan['links'], 'Liens symboliques ignorés (leur cible n’aurait pas de sens sur le serveur)');
         $this->reportSkipped(array_values(array_diff($scan['archives'], array_map(static fn (string $file): string => substr($file, \strlen($root) + 1), $previous))), 'Archives précédentes ignorées (elles auraient gonflé celle-ci)');
         $this->reportPathPackages($root, $scan['packages']);
+        $this->reportUnsharedWork($root, $rootName, $archivePath);
 
         $this->io->success('Archive prête à être transportée sur le serveur.');
 
@@ -484,6 +505,84 @@ final class GitPackCommand extends AbstractGitCommand
         if ('' !== $unknown) {
             $this->io->note("Paquets installés depuis un dossier sans git : {$unknown}\nS'ils ont changé, composer.lock ne le dit pas, et la prod garderait leur ancienne version.");
         }
+    }
+
+    /**
+     * Signale ce que le poste n'a pas encore partagé. L'archive est faite quand même : la règle est celle de l'équipe, la commande la rappelle.
+     *
+     * @param string $archivePath Archive qui vient d'être écrite : ni elle ni les archives précédentes ne comptent comme changements.
+     */
+    private function reportUnsharedWork(string $root, string $rootName, string $archivePath): void
+    {
+        $archive = str_replace('\\', '/', $archivePath);
+        $pattern = self::archivePattern($rootName);
+        $files   = UnsharedWork::uncommitted(
+            $this->runner,
+            $root,
+            static fn (string $path): bool => 1 === preg_match($pattern, basename($path)) || "{$root}/{$path}" === $archive,
+        );
+        if (null !== $files && [] !== $files) {
+            $shown = \array_slice($files, 0, self::MAX_UNSHARED);
+            $this->io->warning(
+                "Changements pas encore commités, que l'archive emporte quand même : " . implode(', ', $shown)
+                . (\count($files) > \count($shown) ? ' … et ' . (\count($files) - \count($shown)) . ' autre(s)' : '') . ".\n"
+                . "Ils iront en prod sans être dans le dépôt : la livraison suivante d'un collègue les annulerait.\n"
+                . "Commitez-les et poussez-les, puis refaites l'archive.",
+            );
+        }
+
+        $unpushed = UnsharedWork::unpushed($this->runner, $root);
+        if (null !== $unpushed && 0 < $unpushed['count']) {
+            $this->io->warning(
+                "{$unpushed['count']} commit(s) pas encore poussé(s) sur {$unpushed['upstream']}, que l'archive emporte quand même.\n"
+                . 'Un collègue qui livrera ensuite sans eux aura la question « Livrer quand même ? » : poussez-les.',
+            );
+        }
+    }
+
+    /**
+     * Propose la règle de fin de ligne quand le dépôt n'en a pas : conseillée, pas obligatoire.
+     *
+     * Ici, sur le poste, et pas sur le serveur : c'est d'ici que partent les commits, et la règle doit être dans le dépôt pour les
+     * protéger tous. Écrite dans le dossier décompressé, elle ne protégerait aucun poste, et la livraison suivante, faite d'un poste
+     * qui ne l'a pas, proposerait de la supprimer de la prod.
+     *
+     * @return bool True si la règle vient d'être écrite : l'archive attend qu'elle soit commitée.
+     *
+     * @throws DeploymentException
+     */
+    private function offerLineEndings(string $root, InputInterface $input): bool
+    {
+        if (!file_exists("{$root}/.git") || LineEndings::hasRule($root)) {
+            return false;
+        }
+
+        $exists = is_file("{$root}/" . LineEndings::FILE);
+        $this->io->stepTitle('Fins de ligne:');
+        $this->io->warn(($exists ? '.gitattributes ne règle pas les fins de ligne' : 'pas de .gitattributes')
+            . " : selon le réglage d'un poste, un fichier peut apparaître modifié en entier, et la fusion en prod y voir un conflit.");
+        if (!$input->isInteractive() || $this->io->isQuiet()) {
+            $this->io->detail('Règle conseillée : lancez mergit:pack sans -n, il la proposera.');
+
+            return false;
+        }
+
+        $this->io->detail($exists ? 'Règle à placer en tête de .gitattributes (vos lignes gardent le dernier mot) :' : 'Contenu du .gitattributes à créer :');
+        $this->io->preview(LineEndings::RULES);
+        $this->io->newLine();
+        if (!$this->io->confirm(($exists ? 'Ajouter cette règle' : 'Créer ce .gitattributes') . ' ? Conseillé, pas obligatoire.', true)) {
+            return false;
+        }
+
+        $this->io->ok(LineEndings::write($root) ? '.gitattributes créé' : 'règle placée en tête de .gitattributes');
+        $this->io->note("Archive non créée : la règle doit d'abord partir dans le dépôt, pour protéger les commits de chacun.");
+        $this->io->stepTitle('Étapes suivantes:');
+        $this->io->numbered(["réenregistrer en LF ce que le dépôt contient encore en CRLF (sans effet s'il n'y en a pas) :"]);
+        $this->io->commands(['git add --renormalize .' => '']);
+        $this->io->numbered(['commiter le tout, .gitattributes compris, puis pousser', 'relancer mergit:pack'], 2);
+        $this->io->newLine();
+
+        return true;
     }
 
     /**

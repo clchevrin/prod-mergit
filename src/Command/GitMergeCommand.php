@@ -28,6 +28,7 @@ use Clchevrin\ProdMergit\Service\DeliveryBuilder;
 use Clchevrin\ProdMergit\Service\DependencyStore;
 use Clchevrin\ProdMergit\Service\GitRunner;
 use Clchevrin\ProdMergit\Service\IgnoreChecker;
+use Clchevrin\ProdMergit\Service\InstalledPackages;
 use Clchevrin\ProdMergit\Service\MergeSimulator;
 use Clchevrin\ProdMergit\Service\MergitContext;
 use Clchevrin\ProdMergit\Service\MergitSettings;
@@ -49,9 +50,10 @@ use Symfony\Component\Console\Output\OutputInterface;
  *
  * Déroulé
  * -------
- *   1. Contrôles : version de git, variables, B différent de la prod, aucune fusion en cours en prod.
+ *   1. Contrôles : version de git, variables, B différent de la prod, aucune fusion en cours en prod, dépendances
+ *      ignorées par le .gitignore et conformes à leur fichier de lock.
  *   2. Préparation de B (.git créé s'il manque), du relais (créé s'il manque) et du remote.
- *   3. Garde-fou Source-HEAD : l'archive doit contenir la dernière livraison.
+ *   3. Garde-fou Source-HEAD : l'archive doit contenir la dernière livraison ; sinon, « Livrer quand même ? [o/N] ».
  *   4. Fichiers que le .gitignore de la prod protège et que la livraison remplacerait : question, puis
  *      commit de livraison construit à côté de B (HEAD et index de B inchangés), déposé sur une
  *      référence temporaire du relais : « main » n'est pas touché.
@@ -200,6 +202,16 @@ final class GitMergeCommand extends AbstractGitCommand
 
             return Command::FAILURE;
         }
+        // Un dossier de dépendances qui ne correspond pas à son fichier de lock serait archivé sous une version qu'il n'a pas.
+        $faulty = InstalledPackages::faulty(InstalledPackages::review($source));
+        if ([] !== $faulty) {
+            $this->io->error(
+                InstalledPackages::explain($faulty) . "\n\nRien n'a été appliqué. Sur le poste de dév, lancez "
+                . InstalledPackages::commands($faulty) . ", puis refaites l'archive (mergit:pack).",
+            );
+
+            return Command::FAILURE;
+        }
 
         $this->io->map(['dossier décompressé' => $source, 'relais' => $relay, 'prod' => $target, 'remote' => $remote]);
         $this->io->newLine();
@@ -288,7 +300,7 @@ final class GitMergeCommand extends AbstractGitCommand
     /**
      * Étapes 2 à 4 : prépare B et le relais, applique le garde-fou, écarte ce que la prod garde, construit et dépose la livraison.
      *
-     * @return Delivery|null Null si la livraison a été refusée, B ne connaissant pas la précédente.
+     * @return Delivery|null Null si la livraison a été refusée, l'historique de B ne contenant pas la précédente.
      *
      * @throws DeploymentException
      */
@@ -320,6 +332,7 @@ final class GitMergeCommand extends AbstractGitCommand
                 SourceCheck::NoTrailer     => 'rien à vérifier : projet livré sans historique git',
                 SourceCheck::NoHistory     => 'vérification impossible',
                 SourceCheck::Unknown       => 'cet historique git ne connaît pas la dernière livraison',
+                SourceCheck::Diverged      => 'cet historique git connaît la dernière livraison, mais ne la contient pas',
             },
         );
         if (SourceCheck::Unknown === $check) {
@@ -329,9 +342,18 @@ final class GitMergeCommand extends AbstractGitCommand
                 . " - l'archive vient d'un poste qui n'a pas récupéré la dernière livraison : livrer annulerait ses changements.\n"
                 . 'Dans le doute, répondez non et comparez avec « mergit:merge --dry-run ».',
             );
-            if (!$dryRun && !$this->io->confirm('Livrer quand même ?')) {
-                return null;
-            }
+        }
+        if (SourceCheck::Diverged === $check && null !== $tip) {
+            $this->io->warning(
+                'Ce dossier connaît le commit de dév de la dernière livraison (' . substr((string) $this->delivery->sourceHead($tip, $source), 0, 7)
+                . "), sans l'avoir dans son historique.\nDeux explications possibles :\n"
+                . " - ce commit a été réécrit (squash d'une pull request, rebase, amend) : son contenu est sans doute là ;\n"
+                . " - l'archive vient d'une branche ou d'un poste qui ne l'a pas fusionné : livrer annulerait ses changements.\n"
+                . 'Dans le doute, répondez non et comparez avec « mergit:merge --dry-run ».',
+            );
+        }
+        if (\in_array($check, [SourceCheck::Unknown, SourceCheck::Diverged], true) && !$dryRun && !$this->io->confirm('Livrer quand même ?')) {
+            return null;
         }
         if (SourceCheck::NoHistory === $check) {
             $this->io->warning(

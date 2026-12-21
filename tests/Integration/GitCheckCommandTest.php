@@ -127,16 +127,38 @@ final class GitCheckCommandTest extends GitWorkspaceTestCase
         self::assertStringContainsString("Un dossier est dans l'autre", $tester->getDisplay());
     }
 
-    public function testItBlocksAnArchivePackedWithoutTheLastDelivery(): void
+    public function testAnArchiveWithoutTheLastDeliveryIsAPointOfAttention(): void
     {
+        // « mergit:merge » posera la question : un historique réécrit (squash, amend) ne doit plus bloquer sans issue.
         $this->commitChanges($this->source, ['src/Export.php' => "export\n"], 'v2 en dév');
         $this->deliverAndPromote();
         $this->git(['checkout', '--quiet', '-b', 'autre-poste', 'HEAD~1'], $this->source);
 
         $tester = $this->check($this->source);
 
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertStringContainsString('! garde-fou Source-HEAD : cet historique git connaît la dernière livraison sans la contenir', $tester->getDisplay());
+        self::assertStringContainsString('« mergit:merge » posera la question', $tester->getDisplay());
+    }
+
+    public function testItBlocksDependenciesThatDoNotMatchTheirLockFile(): void
+    {
+        $this->commitChanges($this->source, ['composer.lock' => json_encode(['packages' => [['name' => 'dompdf/dompdf', 'version' => 'v3.1.0']]], \JSON_THROW_ON_ERROR)], 'dompdf');
+        $this->writeFile($this->source, 'vendor/composer/installed.json', json_encode(['dev' => true, 'packages' => []], \JSON_THROW_ON_ERROR));
+
+        $tester = $this->check($this->source);
+
         self::assertSame(Command::FAILURE, $tester->getStatusCode());
-        self::assertStringContainsString("L'archive ne contient pas la livraison du", $tester->getDisplay());
+        self::assertStringContainsString('vendor/ ne correspond pas à composer.lock :', $tester->getDisplay());
+        self::assertStringContainsString(' - dompdf/dompdf : absent', $tester->getDisplay());
+        self::assertStringContainsString('lancez « composer install », puis refaites l\'archive (mergit:pack)', $tester->getDisplay());
+
+        // « composer install » fait.
+        $this->writeFile($this->source, 'vendor/composer/installed.json', json_encode(['dev' => true, 'packages' => [['name' => 'dompdf/dompdf', 'version' => 'v3.1.0']]], \JSON_THROW_ON_ERROR));
+        $fixed = $this->check($this->source);
+
+        self::assertSame(Command::SUCCESS, $fixed->getStatusCode(), $fixed->getDisplay());
+        self::assertStringContainsString('✓ dépendances : vendor/ : conforme à son fichier de lock', $fixed->getDisplay());
     }
 
     public function testItAnnouncesAFusionAwaitingItsArbitration(): void

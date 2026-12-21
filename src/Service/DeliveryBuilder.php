@@ -148,25 +148,26 @@ final class DeliveryBuilder
     }
 
     /**
-     * Garde-fou multi-poste : l'archive doit contenir la dernière livraison.
+     * Garde-fou multi-poste : l'archive contient-elle la dernière livraison ?
      *
      * Cas concret : une v2 est livrée le 30/11 (Export.php ajouté, ContactController.php modifié).
      * Un autre poste packe ensuite depuis une branche qui ne l'a pas : sans ce contrôle, sa
      * livraison annulerait la modification du contrôleur sans rien dire. On vérifie donc que le
-     * HEAD de dév consigné dans la dernière livraison figure dans l'historique de B. Pas
-     * d'échappatoire : pour revenir en arrière, rollback en prod ou revert en dév.
+     * HEAD de dév consigné dans la dernière livraison figure dans l'historique de B.
      *
-     * Exception : un B qui ne connaît pas du tout ce commit. C'est soit un poste qui n'a pas récupéré la dernière
-     * livraison, soit un projet dont le .git a été recréé, et rien ne les distingue : la commande pose la question.
+     * Quand il n'y figure pas, la commande pose la question au lieu de bloquer. Cas concret (bac à sable) : une pull request
+     * livrée depuis sa branche, puis fusionnée en « Squash and merge » : main contient le code livré, sous un autre commit, et
+     * le blocage d'avant ne laissait aucune issue. Pour revenir en arrière, rollback en prod ou revert en dév : le revert garde
+     * l'historique, et passe sans question.
      *
      * @param string $sourceDir Dépôt de B.
      * @param string|null $relayTip Dernière livraison ({@see self::fetchRelayTip()}).
      * @param string|null $relayDir Relais où lire la dernière livraison quand elle n'a pas été récupérée dans B :
      *                              mergit:check vérifie ainsi l'archive sans rien écrire.
      *
-     * @return SourceCheck Pourquoi l'archive peut partir.
+     * @return SourceCheck Ce que l'historique de B dit de la dernière livraison.
      *
-     * @throws DeploymentException L'archive ne contient pas la dernière livraison.
+     * @throws DeploymentException Dernière livraison illisible.
      */
     public function checkSource(string $sourceDir, ?string $relayTip, ?string $relayDir = null): SourceCheck
     {
@@ -174,13 +175,8 @@ final class DeliveryBuilder
             return SourceCheck::FirstDelivery;
         }
 
-        $readDir  = $relayDir ?? $sourceDir;
-        $previous = $this->git->mustRun(
-            ['show', '--no-patch', '--format=%(trailers:key=' . self::SOURCE_TRAILER . ',valueonly)', $relayTip],
-            $readDir,
-            'Lecture de la dernière livraison impossible.',
-        );
-        if ('' === trim($previous)) {
+        $previous = $this->sourceHead($relayTip, $relayDir ?? $sourceDir);
+        if (null === $previous) {
             return SourceCheck::NoTrailer;
         }
 
@@ -189,26 +185,28 @@ final class DeliveryBuilder
         }
 
         // Code 0 : ancêtre (ou identique). Code 1 : non. Code 128 : commit absent de B.
-        $previous = strtok(trim($previous), "\n") ?: '';
         if ($this->git->run(['merge-base', '--is-ancestor', $previous, 'HEAD'], $sourceDir)->isSuccessful()) {
             return SourceCheck::Verified;
         }
-        if (!$this->git->run(['cat-file', '-e', "{$previous}^{commit}"], $sourceDir)->isSuccessful()) {
-            return SourceCheck::Unknown;
-        }
 
-        // Date et titre mis en forme ici plutôt que par git : sous Windows, mieux vaut ne lui passer aucun accent.
-        $last = $this->git->mustRun(['show', '--no-patch', '--format=%ct%x00%s', $relayTip], $readDir, 'Lecture de la dernière livraison impossible.');
-        $last = explode("\0", $last, 2);
-        $when = date('d/m/Y à H:i', (int) $last[0]);
-        $what = $last[1] ?? '';
+        return $this->git->run(['cat-file', '-e', "{$previous}^{commit}"], $sourceDir)->isSuccessful() ? SourceCheck::Diverged : SourceCheck::Unknown;
+    }
 
-        throw new DeploymentException(
-            "L'archive ne contient pas la livraison du {$when} (« {$what} »).\n\n"
-            . "Elle a été packée depuis une branche ou un poste qui n'a pas récupéré cette livraison : la déployer\n"
-            . "annulerait ses changements sans le dire. Récupérez-la en dév (commit " . substr($previous, 0, 7) . "), puis refaites\n"
-            . 'un « mergit:pack ».',
+    /**
+     * @return string|null HEAD de dév consigné dans une livraison (trailer Source-HEAD) ; null si elle n'en porte pas.
+     *
+     * @throws DeploymentException
+     */
+    public function sourceHead(string $delivery, string $repoDir): ?string
+    {
+        $trailer = $this->git->mustRun(
+            ['show', '--no-patch', '--format=%(trailers:key=' . self::SOURCE_TRAILER . ',valueonly)', $delivery],
+            $repoDir,
+            'Lecture de la dernière livraison impossible.',
         );
+        $first = trim((string) strtok(trim($trailer), "\n"));
+
+        return '' === $first ? null : $first;
     }
 
     /**

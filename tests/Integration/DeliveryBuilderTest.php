@@ -217,7 +217,7 @@ final class DeliveryBuilderTest extends GitWorkspaceTestCase
         self::assertSame(SourceCheck::Verified, $this->builder()->checkSource($this->source, $this->prepare()));
     }
 
-    public function testTheGuardStopsAnArchivePackedWithoutTheLastDelivery(): void
+    public function testTheGuardSpotsAnArchivePackedWithoutTheLastDelivery(): void
     {
         // Cas concret : Clément livre une v2 (Export.php ajouté). Un autre poste packe ensuite depuis
         // une branche qui ne l'a pas : sa livraison retirerait Export.php sans rien dire.
@@ -228,10 +228,39 @@ final class DeliveryBuilderTest extends GitWorkspaceTestCase
         $this->writeFile($this->source, 'src/Autre.php', "autre\n");
         $this->commitAll($this->source, 'Travail sans la v2');
 
-        $this->expectException(DeploymentException::class);
-        $this->expectExceptionMessage("L'archive ne contient pas la livraison du");
+        self::assertSame(SourceCheck::Diverged, $this->builder()->checkSource($this->source, $this->prepare()));
+    }
 
-        $this->builder()->checkSource($this->source, $this->prepare());
+    public function testASquashedPullRequestIsSpottedWithoutBlocking(): void
+    {
+        // Cas concret (bac à sable) : l'export est livré depuis sa branche, puis la pull request est fusionnée en « Squash and merge ».
+        // main contient le même code sous un autre commit : le garde-fou ne peut pas le savoir, il laisse la question à la personne.
+        $this->deliverAndPromote();
+        $this->git(['checkout', '--quiet', '-b', 'export'], $this->source);
+        $this->commitChanges($this->source, ['src/Export.php' => "export\n"], 'Export, étape 1');
+        $this->commitChanges($this->source, ['src/Export.php' => "export complet\n"], 'Export, étape 2');
+        $branch    = $this->head();
+        $delivered = $this->deliverAndPromote();
+        $this->git(['checkout', '--quiet', 'main'], $this->source);
+        $this->git(['merge', '--quiet', '--squash', 'export'], $this->source);
+        $this->git(['commit', '--quiet', '-m', 'Export (#12)'], $this->source);
+        $this->git(['branch', '--quiet', '-D', 'export'], $this->source);
+
+        self::assertSame($branch, $this->builder()->sourceHead($delivered, $this->source));
+        self::assertSame(SourceCheck::Diverged, $this->builder()->checkSource($this->source, $this->prepare()));
+    }
+
+    public function testAnArchiveThatNeverSawTheLastDeliveryIsUnknown(): void
+    {
+        // Poste qui n'a pas récupéré la dernière livraison, ou .git recréé : son historique ne connaît pas du tout ce commit.
+        $this->deliverAndPromote();
+        $other = $this->workspace . '/autre-poste';
+        $this->initRepository($other);
+        $this->commitChanges($other, ['src/FactureController.php' => "v1\n"], 'v1, autre historique');
+        $builder = $this->builder();
+        $builder->prepareSource($other);
+
+        self::assertSame(SourceCheck::Unknown, $builder->checkSource($other, $builder->fetchRelayTip($other, 'demo', $this->relay)));
     }
 
     public function testTheGuardIsSkippedWhenTheLastDeliveryPredatesTheTrailer(): void
@@ -241,6 +270,7 @@ final class DeliveryBuilderTest extends GitWorkspaceTestCase
         $this->git(['push', '--quiet', $this->relay, 'HEAD:refs/heads/main'], $this->source);
 
         self::assertSame(SourceCheck::NoTrailer, $this->builder()->checkSource($this->source, $this->prepare()));
+        self::assertNull($this->builder()->sourceHead($this->relayMain(), $this->relay));
     }
 
     public function testTheGuardCannotCheckAnArchiveWithoutHistory(): void

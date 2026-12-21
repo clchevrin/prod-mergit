@@ -135,11 +135,12 @@ final class MergitStyle extends SymfonyStyle
      * Affiche une liste numérotée (« 1. … ») ; les lignes suivantes d'un élément s'alignent sur son texte.
      *
      * @param list<string> $items
+     * @param int $from Numéro du premier élément : une liste reprend ainsi après des commandes ({@see self::commands()}).
      */
-    public function numbered(array $items): void
+    public function numbered(array $items, int $from = 1): void
     {
         foreach ($items as $index => $item) {
-            $number = '  ' . ($index + 1) . '. ';
+            $number = '  ' . ($index + $from) . '. ';
             $this->writeln($number . str_replace("\n", "\n" . str_repeat(' ', \strlen($number)), $item));
         }
     }

@@ -17,6 +17,7 @@ namespace Clchevrin\ProdMergit\Tests\Integration;
 use Clchevrin\ProdMergit\Command\GitPackCommand;
 use Clchevrin\ProdMergit\Service\GitRunner;
 use Clchevrin\ProdMergit\Service\IgnoreChecker;
+use Clchevrin\ProdMergit\Service\LineEndings;
 use Clchevrin\ProdMergit\Service\MergitSettings;
 use PHPUnit\Framework\Attributes\CoversClass;
 use Symfony\Component\Console\Command\Command;
@@ -39,9 +40,10 @@ final class GitPackCommandTest extends GitWorkspaceTestCase
         $this->project = $this->workspace . '/projet';
         $this->out     = $this->workspace . '/out';
 
-        // Appli type : code versionné ; cache, logs, .env.local et documents déposés ignorés par git.
+        // Appli type : code versionné, règle de fin de ligne ; cache, logs, .env.local et documents déposés ignorés par git.
         $this->initRepository($this->project);
         $this->writeFile($this->project, '.gitignore', "/var/\n/.env.local\n/public/uploads/\n/vendor/\n");
+        $this->writeFile($this->project, '.gitattributes', "* text=auto eol=lf\n");
         $this->writeFile($this->project, 'src/App.php', "<?php // appli\n");
         $this->commitAll($this->project, 'Appli');
         $this->writeFile($this->project, 'var/cache/prod/container.php', "<?php // cache\n");
@@ -324,19 +326,123 @@ final class GitPackCommandTest extends GitWorkspaceTestCase
         self::assertNotContains('projet/var/cache/prod/container.php', $this->entries());
     }
 
+    public function testDependenciesThatDoNotMatchTheirLockFileAreRefused(): void
+    {
+        // Cas concret : composer.lock récupéré d'un collègue (dompdf ajouté), « composer install » oublié.
+        $this->commitChanges($this->project, ['composer.lock' => self::json(['packages' => [['name' => 'dompdf/dompdf', 'version' => 'v3.1.0']]])], 'dompdf');
+        $this->writeFile($this->project, 'vendor/composer/installed.json', self::json(['dev' => true, 'packages' => []]));
+
+        $refused = $this->pack([]);
+
+        self::assertSame(Command::FAILURE, $refused->getStatusCode());
+        self::assertStringContainsString('vendor/ : en écart avec son fichier de lock', $refused->getDisplay());
+        self::assertStringContainsString('vendor/ ne correspond pas à composer.lock : - dompdf/dompdf : absent', self::flat($refused));
+        self::assertStringContainsString('Lancez « composer install », puis relancez mergit:pack.', self::flat($refused));
+        self::assertDirectoryDoesNotExist($this->out);
+
+        // « composer install » fait : l'archive part.
+        $this->writeFile($this->project, 'vendor/composer/installed.json', self::json(['dev' => true, 'packages' => [['name' => 'dompdf/dompdf', 'version' => 'v3.1.0']]]));
+        $packed = $this->pack([]);
+
+        self::assertSame(Command::SUCCESS, $packed->getStatusCode(), $packed->getDisplay());
+        self::assertStringContainsString('vendor/ : conforme à son fichier de lock', $packed->getDisplay());
+    }
+
+    public function testWorkNotYetSharedIsReportedButTheArchiveIsMade(): void
+    {
+        // Poste relié à son dépôt, tout poussé : rien à dire.
+        $remote = $this->workspace . '/depot.git';
+        $this->git(['init', '--bare', '--quiet', $remote], $this->workspace);
+        $this->git(['remote', 'add', 'origin', $remote], $this->project);
+        $this->git(['push', '--quiet', '-u', 'origin', 'main'], $this->project);
+        $clean = $this->pack([]);
+        self::assertSame(Command::SUCCESS, $clean->getStatusCode(), $clean->getDisplay());
+        self::assertStringNotContainsString('pas encore', $clean->getDisplay());
+
+        // Cas concret : un commit pas poussé, un correctif et un brouillon jamais commités.
+        $this->commitChanges($this->project, ['src/Export.php' => "<?php // export\n"], 'Export');
+        $this->writeFile($this->project, 'src/App.php', "<?php // corrigé, pas commité\n");
+        $this->writeFile($this->project, 'src/Brouillon.php', "<?php // jamais commité\n");
+
+        $tester = $this->pack([]);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertStringContainsString("Changements pas encore commités, que l'archive emporte quand même : src/App.php, src/Brouillon.php.", self::flat($tester));
+        self::assertStringContainsString("la livraison suivante d'un collègue les annulerait", self::flat($tester));
+        self::assertStringContainsString('1 commit(s) pas encore poussé(s) sur origin/main', self::flat($tester));
+        self::assertContains('projet/src/Brouillon.php', $this->entries(), 'Signalé, pas retiré : l’archive part telle quelle.');
+    }
+
+    public function testTheLineEndingRuleIsOfferedAndTheArchiveWaitsForItsCommit(): void
+    {
+        $this->git(['rm', '--quiet', '.gitattributes'], $this->project);
+        $this->commitAll($this->project, 'Sans règle de fin de ligne');
+
+        // -n : signalé, l'archive part quand même.
+        $batch = $this->pack([], interactive: false);
+        self::assertSame(Command::SUCCESS, $batch->getStatusCode(), $batch->getDisplay());
+        self::assertStringContainsString('! pas de .gitattributes', $batch->getDisplay());
+        self::assertCount(1, glob($this->out . '/*.zip') ?: []);
+
+        // « non » : rien n'est écrit, l'archive part.
+        $declined = $this->pack([], inputs: ['n']);
+        self::assertSame(Command::SUCCESS, $declined->getStatusCode(), $declined->getDisplay());
+        self::assertStringContainsString('Créer ce .gitattributes ? Conseillé, pas obligatoire. [O/n]', $declined->getDisplay());
+        self::assertFileDoesNotExist($this->project . '/.gitattributes');
+
+        // « oui » : le fichier est écrit, l'archive attend qu'il soit commité.
+        $this->filesystem->remove($this->out);
+        $accepted = $this->pack([], inputs: ['o']);
+        self::assertSame(Command::SUCCESS, $accepted->getStatusCode(), $accepted->getDisplay());
+        self::assertStringContainsString('.gitattributes créé', $accepted->getDisplay());
+        self::assertStringContainsString('Archive non créée', self::flat($accepted));
+        self::assertStringContainsString('git add --renormalize .', $accepted->getDisplay());
+        self::assertStringContainsString('3. relancer mergit:pack', $accepted->getDisplay());
+        self::assertTrue(LineEndings::hasRule($this->project));
+        self::assertDirectoryDoesNotExist($this->out);
+
+        // Commitée, la règle ne fait plus poser de question.
+        $this->commitAll($this->project, 'Règle de fin de ligne');
+        $after = $this->pack([]);
+        self::assertSame(Command::SUCCESS, $after->getStatusCode(), $after->getDisplay());
+        self::assertStringNotContainsString('Fins de ligne', $after->getDisplay());
+    }
+
+    public function testAGitattributesWithoutTheRuleGetsItOnTop(): void
+    {
+        $this->commitChanges($this->project, ['.gitattributes' => "/tests export-ignore\n"], 'Sans règle de fin de ligne');
+
+        $tester = $this->pack([], inputs: ['o']);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertStringContainsString('.gitattributes ne règle pas les fins de ligne', $tester->getDisplay());
+        self::assertStringContainsString('règle placée en tête de .gitattributes', $tester->getDisplay());
+        self::assertStringEndsWith("\n\n/tests export-ignore\n", (string) file_get_contents($this->project . '/.gitattributes'));
+    }
+
     // -------------------------------------------------------------------------
+
+    /** @param array<mixed> $data */
+    private static function json(array $data): string { return json_encode($data, \JSON_THROW_ON_ERROR); }
 
     /**
      * Lance mergit:pack vers le dossier de sortie.
      *
      * @param array<string, mixed> $options
      * @param OutputInterface::VERBOSITY_* $verbosity
+     * @param list<string> $inputs Réponses aux questions, dans l'ordre.
      */
-    private function pack(array $options, MergitSettings $settings = new MergitSettings(), int $verbosity = OutputInterface::VERBOSITY_NORMAL): CommandTester
-    {
+    private function pack(
+        array $options,
+        MergitSettings $settings = new MergitSettings(),
+        int $verbosity = OutputInterface::VERBOSITY_NORMAL,
+        array $inputs = [],
+        bool $interactive = true,
+    ): CommandTester {
         $runner = new GitRunner();
         $tester = new CommandTester(new GitPackCommand($this->project, $runner, new IgnoreChecker($runner), $settings));
-        $tester->execute(['destination' => $this->out, ...$options], ['verbosity' => $verbosity]);
+        $tester->setInputs($inputs);
+        $tester->execute(['destination' => $this->out, ...$options], ['verbosity' => $verbosity, 'interactive' => $interactive]);
 
         return $tester;
     }

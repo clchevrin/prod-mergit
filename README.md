@@ -246,7 +246,9 @@ fois la fusion terminée.
 ## Les commandes
 
 Chaque question est posée en `[o/N]` : « non » par défaut, et d'office en mode non interactif
-(`-n`). **Rien de ce qui modifie le relais ou la production n'est appliqué sans un « o ».**
+(`-n`). **Rien de ce qui modifie le relais ou la production n'est appliqué sans un « o ».** Seule
+exception, la proposition d'un `.gitattributes` par `mergit:pack`, en `[O/n]` : elle n'écrit que dans
+le projet du poste (et en `-n`, rien n'est écrit).
 
 ### `mergit:init` — poste de dév ou dossier décompressé
 
@@ -302,6 +304,64 @@ complète et acceptée. Pour en garder une, déplacez-la.
 `.git`, son `vendor/` ni son `node_modules/`. S'il a changé depuis son installation, la commande ne s'arrête
 pas, mais rappelle le `composer update` à lancer : sans lui, la prod garderait l'ancienne version.
 
+**Dépendances installées.** Chaque dossier de dépendances doit contenir ce qu'attend son fichier de lock :
+la prod l'archive sous la version de ce fichier, et les livraisons suivantes le croiraient à jour. Cas
+concret : un collègue ajoute dompdf (`composer require`) et pousse `composer.lock` ; vous le récupérez,
+oubliez `composer install`, et livrez le premier. La commande compare le fichier de lock au relevé que
+tient l'outil d'installation, et refuse l'archive en cas d'écart :
+
+| Dossier | Fichier de lock | Relevé de l'installation | À lancer |
+|---|---|---|---|
+| `vendor/` | `composer.lock` | `vendor/composer/installed.json` | `composer install` |
+| `node_modules/` | `package-lock.json` | `node_modules/.package-lock.json` (npm 7 et plus) | `npm install` |
+| `assets/vendor/` | `importmap.php` | `assets/vendor/installed.php` | `php bin/console importmap:install` |
+
+```
+[ERROR] vendor/ ne correspond pas à composer.lock :
+         - dompdf/dompdf : absent
+        Livré tel quel, le dossier serait archivé en prod sous la version de son fichier de lock, et les
+        livraisons suivantes le croiraient à jour.
+        Lancez « composer install », puis relancez mergit:pack.
+```
+
+Un paquet de dév n'est attendu que s'il a été installé (pas après `composer install --no-dev`) ; un paquet
+npm facultatif ou de dév peut manquer. Sans fichier de lock ou sans relevé (npm 6, yarn), le dossier est
+annoncé « non vérifiable » et l'archive part. `mergit:check` et `mergit:merge` refont ce contrôle sur le
+serveur.
+
+**Fins de ligne.** Sans règle commune dans le dépôt, un poste réglé autrement que les autres
+(`core.autocrlf`) enregistre en CRLF le fichier qu'il retouche : celui-ci paraît modifié en entier, et la
+fusion en prod y verrait un conflit sur des lignes que personne n'a touchées. Si le `.gitattributes` du
+projet ne règle pas les fins de ligne, ou s'il n'existe pas, la commande propose de l'écrire (`[O/n]`,
+conseillé, pas obligatoire). Les lignes sont celles du `.gitattributes` de ce paquet (`* text=auto eol=lf`,
+CRLF pour `.bat`, `.cmd` et `.ps1`, binaires), placées en tête d'un fichier existant : les lignes du
+projet gardent le dernier mot. Après un « oui », l'archive attend : la règle doit d'abord partir dans le
+dépôt, pour protéger les commits de chacun.
+
+```
+Étapes suivantes:
+  1. réenregistrer en LF ce que le dépôt contient encore en CRLF (sans effet s'il n'y en a pas) :
+       git add --renormalize .
+  2. commiter le tout, .gitattributes compris, puis pousser
+  3. relancer mergit:pack
+```
+
+Après un « non », et en `-n`, l'archive est faite ; la proposition revient au pack suivant. C'est sur le
+poste qu'elle se fait, pas sur le serveur : la règle doit être dans le dépôt, et une livraison faite
+ensuite d'un poste qui ne l'a pas proposerait de la supprimer de la prod.
+
+**Travail pas encore partagé.** En fin d'archive, la commande signale les changements pas encore commités et
+les commits pas encore poussés. Elle ne s'arrête pas : commiter et pousser avant de livrer est une règle
+d'équipe, qu'elle rappelle au moment où elle compte. Cas concret : Alice livre une correction du titre de la
+page d'accueil sans la commiter ; Bob, à jour du dépôt, livre le lendemain une autre modification du même
+template, et le titre d'Alice disparaît de la prod sans que rien ne le signale.
+
+```
+[WARNING] Changements pas encore commités, que l'archive emporte quand même : templates/home/index.html.twig.
+          Ils iront en prod sans être dans le dépôt : la livraison suivante d'un collègue les annulerait.
+          Commitez-les et poussez-les, puis refaites l'archive.
+```
+
 | Lancement (YAML : `var/cache`, `var/log`, `500M`) | Exclusions | Taille max |
 |---|---|---|
 | `mergit:pack` | les 2 du YAML | 500M |
@@ -337,15 +397,16 @@ Passe tout en revue **sans rien écrire** d'autre que son journal (ni fetch, ni 
 
 - git (2.38 à 2.x), PHP, extension zip ;
 - depuis B : `MERGIT_RELAY_DIR` renseignée, dossiers séparés, relais valide (ou absent : il sera créé), dernière
-  livraison, dépendances ignorées par le `.gitignore`, historique de l'archive (un projet sans git
-  est normal), garde-fou `Source-HEAD` ;
+  livraison, dépendances ignorées par le `.gitignore` et conformes à leur fichier de lock, historique de
+  l'archive (un projet sans git est normal), garde-fou `Source-HEAD` ;
 - la production : nouvelle, en service sans historique, ou versionnée (dernier commit), fusion en
   attente, modifications non commitées, remote aligné ;
 - les dépendances (à jour, copie à venir, version introuvable), les archives, `bin/console`.
 
-Elle sort en échec s'il reste un point **bloquant** (relais invalide ou placé dans la prod, archive
-périmée, fusion en attente, dossier d'un autre compte…), ce qui la rend utilisable dans un script ; les points
-d'attention n'empêchent pas de déployer.
+Elle sort en échec s'il reste un point **bloquant** (relais invalide ou placé dans la prod, dépendances
+qui ne correspondent pas à leur fichier de lock, fusion en attente, dossier d'un autre compte…), ce qui la
+rend utilisable dans un script ; les points d'attention (archive dont l'historique ne contient pas la
+dernière livraison, modifications faites sur le serveur…) n'empêchent pas de déployer.
 
 Lancée sur le poste de dév, elle contrôle le projet (`.gitignore`, exclusions de `pack`) et
 signale en bloquant les deux chemins du serveur absents : c'est attendu, ils se renseignent dans
@@ -368,9 +429,10 @@ php bin/console mergit:merge --abort
 Déroulé :
 
 1. **Contrôles** : git, variables, dossiers séparés, aucune fusion en attente en prod, dépendances
-   ignorées par le `.gitignore` de B.
+   ignorées par le `.gitignore` de B et conformes à leur fichier de lock (voir `mergit:pack`).
 2. **Préparation** de B (`.git` créé s'il manque) et du relais (créé s'il manque).
-3. **Garde-fou** : l'archive doit contenir la dernière livraison.
+3. **Garde-fou** : l'archive doit contenir la dernière livraison ; sinon, `Livrer quand même ? [o/N]`
+   (voir [À plusieurs sur le même relais](#à-plusieurs-sur-le-même-relais)).
 4. **Livraison** : d'abord la question sur les fichiers que la prod protège, s'il y en a en danger
    (voir [Le `.gitignore` de la prod](#le-gitignore-de-la-prod)). Puis un commit construit *à côté* de B
    (ni HEAD ni index ne bougent), déposé sur une référence temporaire du relais. `main` n'est pas touché
@@ -469,10 +531,12 @@ les marqueurs avec un éditeur ouvert sur le serveur : le terminal est déjà au
 php bin/console mergit:audit
 ```
 
-Une exception : si un marqueur casse le démarrage de `bin/console` dans la prod (conflit dans
-`src/Kernel.php`, un fichier de `config/`…), aucune commande n'y démarre plus. L'audit se lance
-alors depuis B, dont le code n'a pas de marqueurs. Depuis la prod, c'est aussi la version de
-mergit installée en prod qui tourne, pas celle de la livraison.
+Une exception : si un marqueur casse le démarrage de `bin/console` dans la prod, aucune commande
+n'y démarre plus ; Symfony répond `ParseError … syntax error, unexpected token "<<"`. C'est le cas
+d'un conflit dans `src/Kernel.php` ou dans un fichier de `config/` et, en `APP_ENV=dev`, dans
+n'importe quelle classe de `src/` (un contrôleur suffit) : Symfony y reconstruit son conteneur dès
+qu'un fichier change. L'audit se lance alors depuis B, dont le code n'a pas de marqueurs. Depuis la
+prod, c'est aussi la version de mergit installée en prod qui tourne, pas celle de la livraison.
 
 - **Marqueurs** `<<<<<<<`, `=======` et `>>>>>>>` : à arbitrer dans les fichiers, désignés par `chemin
   absolu:ligne`. Un seul oublié suffit pour que la fusion reste ouverte. Une page d'aide ou un test qui
@@ -572,30 +636,44 @@ fusion qui attend ses arbitrages.
 
 Chaque livraison note dans le trailer `Source-HEAD` le commit de dév dont l'archive est issue.
 À la livraison suivante, `mergit:merge` vérifie que l'historique de la nouvelle archive contient
-ce commit.
+ce commit. Les deux historiques restent séparés : aucun commit de dév n'entre dans le git de la
+prod ; seuls cet identifiant et le `.git` qu'emporte l'archive les relient.
 
 Cas concret : un premier poste livre une v2 (ajoute `Export.php`, modifie
 `ContactController.php`). Un autre poste packe ensuite depuis une branche qui n'a pas la v2. Sans contrôle, sa livraison
 annulerait la modification du contrôleur sans rien dire. Avec :
 
 ```
-L'archive ne contient pas la livraison du 08/12/2026 à 09:10 (« Livraison … — v2 »).
-… Récupérez-la en dév (commit abc1234), puis refaites un « mergit:pack ».
+Ce dossier connaît le commit de dév de la dernière livraison (abc1234), sans l'avoir dans son historique.
+Deux explications possibles :
+ - ce commit a été réécrit (squash d'une pull request, rebase, amend) : son contenu est sans doute là ;
+ - l'archive vient d'une branche ou d'un poste qui ne l'a pas fusionné : livrer annulerait ses changements.
+Dans le doute, répondez non et comparez avec « mergit:merge --dry-run ».
+
+ Livrer quand même ? [o/N]
 ```
 
-Quand l'archive connaît ce commit sans le contenir, il n'y a pas d'échappatoire (`--force`) ; quand elle
-ne le connaît pas du tout, la question est posée (voir
-[Si quelque chose a été supprimé ou abîmé](#si-quelque-chose-a-été-supprimé-ou-abîmé)). Pour revenir en arrière, c'est `mergit:rollback` en prod,
-ou un `git revert` en dév — qui garde l'historique et passe le garde-fou.
+La question est la même quand l'archive ne connaît pas du tout ce commit : poste qui n'a pas récupéré
+la dernière livraison, ou `.git` recréé. « non » par défaut, et en `-n` ; `--dry-run` ne la pose pas,
+et son rapport montre ce que la livraison changerait. Le garde-fou ne bloque pas : un historique
+réécrit après une livraison laisserait sinon la suivante sans issue. Pour ne pas avoir la question :
+
+- livrer depuis la branche principale une fois la pull request fusionnée, et préférer « Create a merge
+  commit » à « Squash and merge » ou « Rebase and merge », qui remplacent les commits de la branche ;
+- ne pas modifier (amend, rebase) un commit déjà livré.
+
+Pour revenir en arrière, c'est `mergit:rollback` en prod, ou un `git revert` en dév — qui garde
+l'historique et passe le garde-fou sans question.
 
 Un projet livré sans git n'a rien à vérifier : c'est un fonctionnement normal, et seul le rapport
 du `--dry-run` montre alors ce qui changerait. Si la dernière livraison venait d'un projet
 versionné et que la nouvelle archive n'a pas de `.git`, la commande l'annonce et demande de relire
-le rapport avec attention.
+le rapport avec attention ; la livraison **suivante** ne pourra pas être vérifiée non plus. Livrez
+depuis un clone git, pas depuis un « Download ZIP » ni une copie sans `.git`.
 
-Deux `mergit:merge` lancés au même moment sur le même relais ne se marchent pas dessus : le
-second à poser sa livraison est refusé (« relancez »), et une simulation dont la référence a été
-remplacée entre-temps le détecte.
+Deux `mergit:merge` lancés au même moment sur le même relais ne se marchent pas dessus : rien n'est
+appliqué en double. Selon le moment, l'un des deux est refusé (« relancez »), ou les deux s'arrêtent
+pendant la simulation : relancez-les l'un après l'autre.
 
 ### Un dossier créé par un autre compte Windows
 

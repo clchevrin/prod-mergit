@@ -137,18 +137,72 @@ final class GitMergeCommandTest extends GitWorkspaceTestCase
         self::assertDirectoryDoesNotExist($this->relay);
     }
 
-    public function testAStaleArchiveStopsBeforeAnythingIsSent(): void
+    public function testAnArchiveWithoutTheLastDeliveryNeedsAYes(): void
     {
         $this->writeFile($this->source, 'src/Export.php', "export\n");
         $this->commitAll($this->source, 'v2 en dév');
         $this->promoteAndCloneProd();
         $this->git(['checkout', '--quiet', '-b', 'autre-poste', 'HEAD~1'], $this->source);
 
-        $tester = $this->merge();
+        // « non », et « non » d'office en -n : rien n'est envoyé.
+        $refused = $this->merge([], ['n']);
+        $batch   = $this->merge([], [], interactive: false);
+
+        foreach ([$refused, $batch] as $tester) {
+            self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+            self::assertStringContainsString("connaît le commit de dév de la dernière livraison", self::flat($tester));
+            self::assertStringContainsString('squash', self::flat($tester));
+            self::assertStringContainsString('Livraison abandonnée', $tester->getDisplay());
+        }
+        self::assertSame('', $this->gitOutput(['for-each-ref', 'refs/mergit'], $this->relay));
+
+        // La simulation ne pose pas la question : son rapport sert justement à trancher.
+        $preview = $this->merge();
+        self::assertSame(Command::SUCCESS, $preview->getStatusCode(), $preview->getDisplay());
+        self::assertStringContainsString('src/Export.php', $preview->getDisplay());
+        self::assertFileExists($this->prod . '/src/Export.php');
+    }
+
+    public function testAfterASquashTheCodeOfMainIsDeliveredOnceConfirmed(): void
+    {
+        // Cas concret (bac à sable) : l'export est livré depuis sa branche, la pull request fusionnée en « Squash and merge »,
+        // puis Alice ajoute une v3 sur main. Avant, la livraison suivante était bloquée sans issue.
+        $this->promoteAndCloneProd();
+        $this->git(['checkout', '--quiet', '-b', 'export'], $this->source);
+        $this->commitChanges($this->source, ['src/Export.php' => "export\n"], 'Export, étape 1');
+        $this->commitChanges($this->source, ['src/Export.php' => "export complet\n"], 'Export, étape 2');
+        $fromBranch = $this->merge([], ['o']);
+        self::assertSame(Command::SUCCESS, $fromBranch->getStatusCode(), $fromBranch->getDisplay());
+        $this->git(['checkout', '--quiet', 'main'], $this->source);
+        $this->git(['merge', '--quiet', '--squash', 'export'], $this->source);
+        $this->git(['commit', '--quiet', '-m', 'Export (#12)'], $this->source);
+        $this->git(['branch', '--quiet', '-D', 'export'], $this->source);
+        $this->commitChanges($this->source, ['src/App.php' => "v3\n"], 'v3 en dév');
+
+        $tester = $this->merge([], ['o', 'o']);
+
+        self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+        self::assertStringContainsString('connaît la dernière livraison, mais ne la contient pas', self::flat($tester));
+        self::assertStringContainsString('[OK] Livraison terminée', $tester->getDisplay());
+        self::assertSame("v3\n", self::text($this->prod . '/src/App.php'));
+        self::assertSame("export complet\n", self::text($this->prod . '/src/Export.php'));
+    }
+
+    public function testDependenciesThatDoNotMatchTheirLockFileStopBeforeAnythingIsSent(): void
+    {
+        // Archive faite après un « composer install » oublié : vendor/ n'a pas dompdf, que composer.lock attend.
+        $this->commitChanges($this->source, [
+            '.gitignore'    => "/vendor/\n",
+            'composer.lock' => json_encode(['packages' => [['name' => 'dompdf/dompdf', 'version' => 'v3.1.0']]], \JSON_THROW_ON_ERROR),
+        ], 'dompdf');
+        $this->writeFile($this->source, 'vendor/composer/installed.json', json_encode(['dev' => true, 'packages' => []], \JSON_THROW_ON_ERROR));
+
+        $tester = $this->merge([], ['o']);
 
         self::assertSame(Command::FAILURE, $tester->getStatusCode());
-        self::assertStringContainsString('ne contient pas la livraison', $tester->getDisplay());
-        self::assertSame('', $this->gitOutput(['for-each-ref', 'refs/mergit'], $this->relay));
+        self::assertStringContainsString('vendor/ ne correspond pas à composer.lock : - dompdf/dompdf : absent', self::flat($tester));
+        self::assertStringContainsString("Rien n'a été appliqué. Sur le poste de dév, lancez « composer install »", self::flat($tester));
+        self::assertDirectoryDoesNotExist($this->relay);
     }
 
     // -------------------------------------------------------------------------

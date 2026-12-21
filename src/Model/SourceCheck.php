@@ -18,10 +18,10 @@ declare(strict_types=1);
 namespace Clchevrin\ProdMergit\Model;
 
 /**
- * Issue du garde-fou Source-HEAD quand il laisse passer l'archive.
+ * Issue du garde-fou Source-HEAD.
  *
- * Le cas bloquant (archive qui ne contient pas la dernière livraison) n'en fait pas partie :
- * il lève une exception, sans échappatoire.
+ * Il ne bloque jamais : quand l'historique de l'archive ne contient pas la dernière livraison ({@see self::Unknown},
+ * {@see self::Diverged}), mergit:merge pose la question, « non » par défaut.
  */
 enum SourceCheck: string
 {
@@ -39,4 +39,10 @@ enum SourceCheck: string
 
     /** B a un historique, mais ne connaît pas du tout ce commit (.git recréé, ou poste en retard) : à confirmer par la personne. */
     case Unknown = 'unknown';
+
+    /**
+     * B connaît ce commit, mais il n'est pas dans son historique : réécrit depuis (squash d'une pull request, rebase, amend),
+     * ou récupéré sans être fusionné (fetch sans merge, autre branche). Rien ne les distingue : à confirmer par la personne.
+     */
+    case Diverged = 'diverged';
 }
