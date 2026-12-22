@@ -4,13 +4,14 @@ Les évolutions notables de prod-mergit, de la plus récente à la plus ancienne
 [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), les numéros de version le
 [versionnage sémantique](https://semver.org/lang/fr/).
 
-## [1.0.0] - 2026-12-22
+## [1.1.0] - 2026-12-22
 
 Première version stable : une refonte complète, sans compatibilité avec la 0.x
 ([venir de la 0.x](docs/installation.md#venir-de-la-0x)).
 
 ### Ajouté
 
+- Compatibilité avec Symfony 8, à partir de la 8.1.15 ; Symfony 7.4 (7.4.27 et plus) reste pris en charge.
 - `mergit:init` : chemins du serveur (`.env.local`) et réglages du projet (YAML), renseignés par questions.
 - `mergit:merge` fait tout le flux depuis le dossier décompressé : relais créé au besoin, livraison, simulation
   (`--dry-run`), fusion confirmée, abandon d'une fusion en conflit (`--abort`), message de déploiement (`-m`).
@@ -83,6 +84,7 @@ Première version stable : une refonte complète, sans compatibilité avec la 0.
 
 - Première version : bundle Symfony de déploiement par dépôt relais, commandes console, licence EUPL-1.2.
 
+[1.1.0]: https://github.com/clchevrin/prod-mergit/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/clchevrin/prod-mergit/compare/v0.3.0...v1.0.0
 [0.3.0]: https://github.com/clchevrin/prod-mergit/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/clchevrin/prod-mergit/compare/v0.1.0...v0.2.0

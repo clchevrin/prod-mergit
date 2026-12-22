@@ -7,7 +7,7 @@
 | Outil | Version | Où |
 |---|---|---|
 | PHP | 8.2 et plus, extension `zip` | poste de dév et serveur |
-| Symfony | 7.4, à partir de 7.4.27 | l'application qui installe le bundle |
+| Symfony | 7.4 ou 8.1, à partir de 7.4.27 | l'application qui installe le bundle |
 | git | 2.38 à 2.x | poste de dév et serveur |
 | Composer | 2 | poste de dév seulement |
 
@@ -53,7 +53,7 @@ composer require clchevrin/prod-mergit:^1.0 -W
 
 `-W` (`--with-all-dependencies`) laisse Composer mettre à jour les paquets Symfony de l'application s'ils sont
 antérieurs à 7.4.27, la version minimale du bundle ; sans lui, Composer s'arrête et demande de les nommer. La contrainte
-`^1.0` prend les correctifs et les versions mineures de la 1.x, jamais une 2.0 : un changement incompatible demande de
+`~1.1` prend les correctifs et les versions mineures de la 1.x, jamais une 2.0 : un changement incompatible demande de
 changer la contrainte à la main.
 
 ### Activer le bundle

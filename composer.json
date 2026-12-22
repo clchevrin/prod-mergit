@@ -1,54 +1,63 @@
 {
-    "name": "clchevrin/prod-mergit",
-    "description": "Déploie une application Symfony sur un serveur sans accès réseau : l'archive du projet est livrée à la prod par un dépôt git relais, avec simulation préalable, fusion confirmée, suivi des conflits, dépendances archivées et retour arrière.",
-    "type": "symfony-bundle",
-    "license": "EUPL-1.2",
-    "keywords": ["git", "deploiement", "symfony", "console", "air-gapped"],
-    "homepage": "https://github.com/clchevrin/prod-mergit",
-    "authors": [
-        {
-            "name": "Clément Chevrin",
-            "email": "95890679+ClementChevrin@users.noreply.github.com"
-        }
+  "name": "clchevrin/prod-mergit",
+  "description": "Déploie une application Symfony sur un serveur sans accès réseau : l'archive du projet est livrée à la prod par un dépôt git relais, avec simulation préalable, fusion confirmée, suivi des conflits, dépendances archivées et retour arrière.",
+  "type": "symfony-bundle",
+  "license": "EUPL-1.2",
+  "keywords": [
+    "git",
+    "deploiement",
+    "symfony",
+    "console",
+    "air-gapped"
+  ],
+  "homepage": "https://github.com/clchevrin/prod-mergit",
+  "authors": [
+    {
+      "name": "Clément Chevrin",
+      "email": "95890679+ClementChevrin@users.noreply.github.com"
+    }
+  ],
+  "support": {
+    "issues": "https://github.com/clchevrin/prod-mergit/issues",
+    "source": "https://github.com/clchevrin/prod-mergit",
+    "docs": "https://github.com/clchevrin/prod-mergit/tree/main/docs"
+  },
+  "require": {
+    "php": ">=8.2",
+    "ext-zip": "*",
+    "composer-runtime-api": "^2.0",
+    "symfony/config": "^7.4.27 || ^8.1.15",
+    "symfony/console": "^7.4.27 || ^8.1.15",
+    "symfony/dependency-injection": "^7.4.27 || ^8.1.15",
+    "symfony/filesystem": "^7.4.27 || ^8.1.15",
+    "symfony/http-kernel": "^7.4.27 || ^8.1.15",
+    "symfony/process": "^7.4.27 || ^8.1.15",
+    "symfony/service-contracts": "^3.8"
+  },
+  "require-dev": {
+    "phpstan/phpstan": "^2.4",
+    "phpunit/phpunit": "^11.5.50 || ^12.5.22 || ^13.5"
+  },
+  "autoload": {
+    "psr-4": {
+      "Clchevrin\\ProdMergit\\": "src/"
+    }
+  },
+  "autoload-dev": {
+    "psr-4": {
+      "Clchevrin\\ProdMergit\\Tests\\": "tests/"
+    }
+  },
+  "scripts": {
+    "test": [
+      "Composer\\Config::disableProcessTimeout",
+      "phpunit"
     ],
-    "support": {
-        "issues": "https://github.com/clchevrin/prod-mergit/issues",
-        "source": "https://github.com/clchevrin/prod-mergit",
-        "docs": "https://github.com/clchevrin/prod-mergit/tree/main/docs"
-    },
-    "require": {
-        "php": ">=8.2",
-        "ext-zip": "*",
-        "composer-runtime-api": "^2.0",
-        "symfony/config": "^7.4.27",
-        "symfony/console": "^7.4.27",
-        "symfony/dependency-injection": "^7.4.27",
-        "symfony/filesystem": "^7.4.27",
-        "symfony/http-kernel": "^7.4.27",
-        "symfony/process": "^7.4.27",
-        "symfony/service-contracts": "^3.8"
-    },
-    "require-dev": {
-        "phpstan/phpstan": "^2.4",
-        "phpunit/phpunit": "^11.5.50 || ^12.5.22 || ^13.5"
-    },
-    "autoload": {
-        "psr-4": {
-            "Clchevrin\\ProdMergit\\": "src/"
-        }
-    },
-    "autoload-dev": {
-        "psr-4": {
-            "Clchevrin\\ProdMergit\\Tests\\": "tests/"
-        }
-    },
-    "scripts": {
-        "test": ["Composer\\Config::disableProcessTimeout", "phpunit"],
-        "analyse": "phpstan analyse --memory-limit=1G"
-    },
-    "config": {
-        "sort-packages": true
-    },
-    "minimum-stability": "stable",
-    "prefer-stable": true
+    "analyse": "phpstan analyse --memory-limit=1G"
+  },
+  "config": {
+    "sort-packages": true
+  },
+  "minimum-stability": "stable",
+  "prefer-stable": true
 }
