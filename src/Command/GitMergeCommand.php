@@ -320,7 +320,7 @@ final class GitMergeCommand extends AbstractGitCommand
         $tip = $this->io->step(
             'Dernière livraison:',
             fn (): ?string => $this->delivery->fetchRelayTip($source, $remote, $relay),
-            fn (?string $tip): string => null === $tip ? 'aucune — premier envoi sur ce relais' : $this->describe($tip, $source),
+            fn (?string $tip): string => null === $tip ? 'aucune — premier envoi sur ce relais' : OutputFormatter::escape($this->describe($tip, $source)),
         );
 
         $check = $this->io->step(
@@ -524,7 +524,7 @@ final class GitMergeCommand extends AbstractGitCommand
         $this->io->step(
             'Commit de déploiement:',
             fn (): string => $this->merger->finalize($target),
-            fn (string $sha): string => $this->describe($sha, $target),
+            fn (string $sha): string => OutputFormatter::escape($this->describe($sha, $target)),
         );
 
         return $this->finish($target, $source, 'HEAD^1', "Livraison terminée :\n{$target}");
@@ -743,9 +743,12 @@ final class GitMergeCommand extends AbstractGitCommand
         return '« ' . OutputFormatter::escape($fields[1] ?? '') . ' » du ' . date('d/m/Y à H:i', (int) $fields[0]);
     }
 
-    /** @return string « abc1234 Livraison 2026-11-30 16:20 — message » */
+    /**
+     * @return string « abc1234 Livraison 2026-11-30 16:20 — message », brut : à échapper pour writeln(), pas pour note() ou
+     *                warning(), qui échappent eux-mêmes (deux fois, un « < » s'afficherait « \< »).
+     */
     private function describe(string $commit, string $repoDir): string
     {
-        return OutputFormatter::escape(trim($this->runner->run(['log', '-1', '--format=%h %s', $commit], $repoDir)->getOutput()));
+        return trim($this->runner->run(['log', '-1', '--format=%h %s', $commit], $repoDir)->getOutput());
     }
 }

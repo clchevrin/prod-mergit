@@ -366,6 +366,24 @@ final class BrokenEnvironmentTest extends GitWorkspaceTestCase
         self::assertSame(self::lines([1 => 'ligne 1 v2', 5 => 'ligne 5 v3']), $this->inProd('src/App.php'));
     }
 
+    public function testTheLastDeliveryIsQuotedAsItWasWritten(): void
+    {
+        // Titre de livraison avec des chevrons, puis .git de la prod supprimé : la note qui nomme la dernière livraison
+        // l'échappait une seconde fois, et Symfony (7.4.27 et plus) affiche alors « \<contact\> ».
+        $this->setEnvironmentVariable('COLUMNS', '120');
+        $this->nextVersion();
+        $delivered = $this->launch(GitMergeCommand::class, self::YES, options: ['--message' => 'Formulaire <contact>']);
+        self::assertSame(Command::SUCCESS, $delivered->getStatusCode(), $delivered->getDisplay());
+        $this->break(['site/prod/.git']);
+        $this->writeFile($this->source, 'src/Nouveau.php', "nouveau v4\n");
+
+        $display = $this->launch(GitMergeCommand::class, ['n'])->getDisplay();
+
+        self::assertStringContainsString('sa dernière livraison est connue', $display);
+        self::assertStringContainsString('Formulaire <contact>', $display);
+        self::assertStringNotContainsString('\\<', $display);
+    }
+
     // -------------------------------------------------------------------------
 
     /** Le correctif fait sur le serveur, sa configuration et ses documents sont intacts, et rien d'indésirable n'est suivi par git. */
@@ -440,8 +458,9 @@ final class BrokenEnvironmentTest extends GitWorkspaceTestCase
      * @param class-string<Command> $class
      * @param list<string> $inputs
      * @param string|null $from Dossier d'où elle est lancée ; null = le dossier décompressé.
+     * @param array<string, string> $options Options de la commande (« --message » => …).
      */
-    private function launch(string $class, array $inputs = [], ?string $from = null): CommandTester
+    private function launch(string $class, array $inputs = [], ?string $from = null, array $options = []): CommandTester
     {
         $extension = (new ProdMergitBundle())->getContainerExtension();
         self::assertNotNull($extension);
@@ -458,7 +477,7 @@ final class BrokenEnvironmentTest extends GitWorkspaceTestCase
 
         $tester = new CommandTester($command);
         $tester->setInputs($inputs);
-        $tester->execute([], ['interactive' => true]);
+        $tester->execute($options, ['interactive' => true]);
 
         return $tester;
     }

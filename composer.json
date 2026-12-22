@@ -4,27 +4,33 @@
     "type": "symfony-bundle",
     "license": "EUPL-1.2",
     "keywords": ["git", "deploiement", "symfony", "console", "air-gapped"],
+    "homepage": "https://github.com/clchevrin/prod-mergit",
     "authors": [
         {
             "name": "Clément Chevrin",
             "email": "95890679+ClementChevrin@users.noreply.github.com"
         }
     ],
+    "support": {
+        "issues": "https://github.com/clchevrin/prod-mergit/issues",
+        "source": "https://github.com/clchevrin/prod-mergit",
+        "docs": "https://github.com/clchevrin/prod-mergit/tree/main/docs"
+    },
     "require": {
         "php": ">=8.2",
         "ext-zip": "*",
         "composer-runtime-api": "^2.0",
-        "symfony/config": "^7.4",
-        "symfony/console": "^7.4",
-        "symfony/dependency-injection": "^7.4",
-        "symfony/filesystem": "^7.4",
-        "symfony/http-kernel": "^7.4",
-        "symfony/process": "^7.4",
-        "symfony/service-contracts": "^2.5 || ^3.0"
+        "symfony/config": "^7.4.27",
+        "symfony/console": "^7.4.27",
+        "symfony/dependency-injection": "^7.4.27",
+        "symfony/filesystem": "^7.4.27",
+        "symfony/http-kernel": "^7.4.27",
+        "symfony/process": "^7.4.27",
+        "symfony/service-contracts": "^3.8"
     },
     "require-dev": {
-        "phpstan/phpstan": "^2.3",
-        "phpunit/phpunit": "^10.5"
+        "phpstan/phpstan": "^2.4",
+        "phpunit/phpunit": "^11.5.50 || ^12.5.22 || ^13.5"
     },
     "autoload": {
         "psr-4": {
@@ -37,7 +43,7 @@
         }
     },
     "scripts": {
-        "test": "phpunit",
+        "test": ["Composer\\Config::disableProcessTimeout", "phpunit"],
         "analyse": "phpstan analyse --memory-limit=1G"
     },
     "config": {

@@ -340,7 +340,8 @@ final class MergitStyle extends SymfonyStyle
         $lines  = explode("\n", '[ERROR] ' . implode("\n", (array) $message));
         $this->journal?->log('affiche', implode("\n", $lines));
         $output = $this->target instanceof ConsoleOutputInterface ? $this->target->getErrorOutput() : $this->target;
-        $output->writeln((new FormatterHelper())->formatBlock(array_map(OutputFormatter::escape(...), $lines), 'error', true), OutputInterface::VERBOSITY_QUIET);
+        // formatBlock() échappe lui-même chaque ligne : échappées ici aussi, les balises s'afficheraient précédées de « \ ».
+        $output->writeln((new FormatterHelper())->formatBlock($lines, 'error', true), OutputInterface::VERBOSITY_QUIET);
     }
 
     /**

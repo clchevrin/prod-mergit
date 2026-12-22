@@ -1,0 +1,57 @@
+# Intégration continue : failles connues des dépendances, analyse statique et suite de tests.
+# Le badge « CI » du README affiche l'état du dernier passage sur main.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+# Un nouveau push annule le passage en cours sur la même branche.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  analyse:
+    name: Analyse (composer audit, PHPStan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.6'
+          extensions: zip
+          coverage: none
+      - run: composer install --no-interaction --no-progress --prefer-dist
+      # Une dépendance touchée par une faille connue fait échouer la CI.
+      - run: composer audit
+      - run: composer analyse
+
+  tests:
+    # Sous Windows, comme les postes et les serveurs : la suite monte de vrais dépôts git, environ une heure.
+    name: PHPUnit (PHP ${{ matrix.php }}, Windows)
+    runs-on: windows-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.2', '8.5', '8.6']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: zip
+          coverage: none
+      - run: composer install --no-interaction --no-progress --prefer-dist
+      - run: composer test
+        env:
+          # Le dossier temporaire par défaut du runner est un chemin court (RUNNER~1) : les tests comparent des chemins.
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
