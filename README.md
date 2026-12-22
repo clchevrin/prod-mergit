@@ -3,7 +3,7 @@
 [![CI](https://github.com/clchevrin/prod-mergit/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/clchevrin/prod-mergit/actions/workflows/ci.yml)
 [![Version](https://img.shields.io/github/v/tag/clchevrin/prod-mergit?sort=semver&label=version)](https://github.com/clchevrin/prod-mergit/tags)
 [![PHP 8.2 et plus](https://img.shields.io/badge/PHP-8.2%20et%20plus-777BB4?logo=php&logoColor=white)](docs/installation.md#prérequis)
-[![Symfony 7.4](https://img.shields.io/badge/Symfony-7.4-000000?logo=symfony&logoColor=white)](docs/installation.md#prérequis)
+[![Symfony 7.4 et 8](https://img.shields.io/badge/Symfony-7.4%20et%208-000000?logo=symfony&logoColor=white)](docs/installation.md#prérequis)
 [![git 2.38 à 2.x](https://img.shields.io/badge/git-2.38%20%C3%A0%202.x-F05032?logo=git&logoColor=white)](docs/installation.md#prérequis)
 [![PHPStan niveau max](https://img.shields.io/badge/PHPStan-niveau%20max-2A5EA7)](phpstan.neon.dist)
 [![Licence EUPL-1.2](https://img.shields.io/badge/licence-EUPL--1.2-003399)](LICENSE)
@@ -55,7 +55,7 @@ production. Les dépendances passent à côté, archivées en prod. Le détail :
 | Outil | Version | Où |
 |---|---|---|
 | PHP | 8.2 et plus, extension `zip` | poste de dév et serveur |
-| Symfony | 7.4, à partir de 7.4.27 | l'application |
+| Symfony | 7.4 à partir de 7.4.27, 8 à partir de 8.1.15 | l'application |
 | git | 2.38 à 2.x | poste de dév et serveur |
 | Composer | 2 | poste de dév seulement |
 
@@ -74,10 +74,10 @@ Le paquet n'est pas publié sur Packagist : déclarez son dépôt dans le `compo
 }
 ```
 
-installez-le (`-W` laisse Composer mettre à jour les paquets Symfony de l'application, s'ils sont antérieurs à 7.4.27),
+installez-le (`-W` laisse Composer mettre à jour les paquets Symfony de l'application, s'ils sont trop anciens),
 
 ```bash
-composer require clchevrin/prod-mergit:^1.0 -W
+composer require clchevrin/prod-mergit:~1.1 -W
 ```
 
 puis activez le bundle, qui n'a pas de recipe Flex :

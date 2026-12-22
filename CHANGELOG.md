@@ -6,12 +6,22 @@ Les évolutions notables de prod-mergit, de la plus récente à la plus ancienne
 
 ## [1.1.0] - 2026-12-22
 
+### Ajouté
+
+- Compatibilité avec Symfony 8, à partir de la 8.1.15 ; Symfony 7.4 (7.4.27 et plus) reste pris en charge.
+
+### Modifié
+
+- Commande d'installation de la documentation en `~1.1` : sous Windows, `composer` est un `.bat`, et l'invite de commandes
+  retire le `^` de `^1.0`, que Composer lit alors « 1.0 » exactement.
+
+## [1.0.0] - 2026-12-22
+
 Première version stable : une refonte complète, sans compatibilité avec la 0.x
 ([venir de la 0.x](docs/installation.md#venir-de-la-0x)).
 
 ### Ajouté
 
-- Compatibilité avec Symfony 8, à partir de la 8.1.15 ; Symfony 7.4 (7.4.27 et plus) reste pris en charge.
 - `mergit:init` : chemins du serveur (`.env.local`) et réglages du projet (YAML), renseignés par questions.
 - `mergit:merge` fait tout le flux depuis le dossier décompressé : relais créé au besoin, livraison, simulation
   (`--dry-run`), fusion confirmée, abandon d'une fusion en conflit (`--abort`), message de déploiement (`-m`).

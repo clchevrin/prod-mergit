@@ -133,7 +133,7 @@ fonction compatible `1.1.0`, un changement incompatible `2.0.0`. Composer les li
    git push origin v1.1.0
    ```
 
-5. Dans chaque application, sur le poste de dév : `composer update clchevrin/prod-mergit -W` (la contrainte `^1.0`
+5. Dans chaque application, sur le poste de dév : `composer update clchevrin/prod-mergit -W` (la contrainte `~1.1`
    prend les versions 1.x), puis livrez comme d'habitude : `mergit:merge` proposera de copier le nouveau `vendor/`.
 
 Facultatif : sur GitHub, une *release* créée depuis le tag (onglet **Releases**), avec la section du CHANGELOG.

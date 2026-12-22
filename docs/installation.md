@@ -7,7 +7,7 @@
 | Outil | Version | Où |
 |---|---|---|
 | PHP | 8.2 et plus, extension `zip` | poste de dév et serveur |
-| Symfony | 7.4 ou 8.1, à partir de 7.4.27 | l'application qui installe le bundle |
+| Symfony | 7.4 à partir de 7.4.27, 8 à partir de 8.1.15 | l'application qui installe le bundle |
 | git | 2.38 à 2.x | poste de dév et serveur |
 | Composer | 2 | poste de dév seulement |
 
@@ -28,7 +28,7 @@
   Au-delà, git 3 n'ouvrira plus le relais par son seul chemin : `mergit:init`, `mergit:check` et `mergit:merge`
   s'arrêtent en le disant ; `mergit:audit`, `mergit:rollback` et `mergit:log`, qui ne touchent que la prod,
   continuent. Une version de mergit pour git 3 suivra sa sortie.
-- **Symfony 7.4.27 au moins** : avant, `symfony/process` et `symfony/filesystem`, que mergit appelle directement, ont
+- **Symfony 7.4.27 au moins, ou 8.1.15 en version 8** : avant, `symfony/process` et `symfony/filesystem`, que mergit appelle directement, ont
   des failles publiées ([CHANGELOG](../CHANGELOG.md#sécurité)).
 - **Le serveur n'a besoin ni de Composer, ni d'Internet** : `vendor/` arrive dans l'archive, et le bundle avec lui.
 - prod-mergit est développé et testé sous Windows, pour des serveurs IIS.
@@ -48,13 +48,14 @@ Le paquet n'est pas publié sur Packagist. Déclarez son dépôt dans le `compos
 puis :
 
 ```bash
-composer require clchevrin/prod-mergit:^1.0 -W
+composer require clchevrin/prod-mergit:~1.1 -W
 ```
 
 `-W` (`--with-all-dependencies`) laisse Composer mettre à jour les paquets Symfony de l'application s'ils sont
-antérieurs à 7.4.27, la version minimale du bundle ; sans lui, Composer s'arrête et demande de les nommer. La contrainte
+antérieurs à la version minimale du bundle (7.4.27, ou 8.1.15 en version 8) ; sans lui, Composer s'arrête et demande de les nommer. La contrainte
 `~1.1` prend les correctifs et les versions mineures de la 1.x, jamais une 2.0 : un changement incompatible demande de
-changer la contrainte à la main.
+changer la contrainte à la main. Elle s'écrit avec `~` plutôt que `^` : sous Windows, l'invite de commandes retire le `^`,
+et Composer cherche alors cette version exacte.
 
 ### Activer le bundle
 
@@ -131,7 +132,7 @@ La 1.0 est une refonte : aucune compatibilité avec la 0.x n'est assurée.
 
 Pour passer une application en 1.0 :
 
-1. sur le poste de dév, `composer require clchevrin/prod-mergit:^1.0 -W` ;
+1. sur le poste de dév, `composer require clchevrin/prod-mergit:~1.1 -W` ;
 2. retirez les lignes `HOST_REMOTE_DIR` et `HOST_TARGET_DIR` des `.env.local`, qui ne servent plus ; depuis la
    prod, aucune variable n'est nécessaire ;
 3. livrez comme d'habitude : `mergit:pack`, puis dans le dossier décompressé `mergit:init` (chemins du serveur),
